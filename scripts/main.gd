@@ -1,0 +1,321 @@
+extends Node2D
+
+enum State { MENU, PLAYING, PAUSED, WON, LOST }
+const PLAYER_SCENE := preload("res://scenes/player.tscn")
+const ENEMY_SCENE := preload("res://scenes/enemy.tscn")
+const BULLET_SCENE := preload("res://scenes/bullet.tscn")
+const ARENA := Rect2(32, 108, 1216, 580)
+
+@export var round_duration: float = 180.0
+@export var shot_interval: float = 0.5
+@export var initial_spawn_interval: float = 1.1
+@export var spawn_interval_decrease: float = 0.14
+@export var minimum_spawn_interval: float = 0.25
+@export var difficulty_step: float = 30.0
+@export var enemy_limit: int = 100
+
+var state: State = State.MENU
+var elapsed: float = 0.0
+var kills: int = 0
+var shot_cooldown: float = 0.0
+var spawn_cooldown: float = 0.0
+var enemies: Array[Chaser] = []
+var bullets: Array[Projectile] = []
+var player: Survivor
+var world: Node2D
+var rng := RandomNumberGenerator.new()
+var hud_health: Label
+var hud_time: Label
+var hud_kills: Label
+var progress: ColorRect
+var overlay: Control
+var overlay_title: Label
+var overlay_description: Label
+var primary_button: Button
+var secondary_button: Button
+
+func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	_register_input()
+	rng.randomize()
+	world = Node2D.new()
+	world.name = "World"
+	add_child(world)
+	player = PLAYER_SCENE.instantiate()
+	world.add_child(player)
+	player.visible = false
+	_build_ui()
+	_show_overlay("FIRST CONTACT", "A three-minute survival experiment.\nMove. Keep your distance. Your weapon does the rest.", "BEGIN RUN")
+	_update_hud()
+
+func _register_input() -> void:
+	var bindings := {
+		"move_left": [KEY_A, KEY_LEFT], "move_right": [KEY_D, KEY_RIGHT],
+		"move_up": [KEY_W, KEY_UP], "move_down": [KEY_S, KEY_DOWN],
+		"pause_run": [KEY_ESCAPE]
+	}
+	for action in bindings:
+		if not InputMap.has_action(action):
+			InputMap.add_action(action)
+		for key in bindings[action]:
+			var event := InputEventKey.new()
+			event.physical_keycode = key
+			if not InputMap.action_has_event(action, event):
+				InputMap.action_add_event(action, event)
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event.is_action_pressed("pause_run") and not event.is_echo():
+		if state == State.PLAYING or state == State.PAUSED:
+			toggle_pause()
+			get_viewport().set_input_as_handled()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and state == State.PLAYING:
+		toggle_pause()
+
+func _physics_process(delta: float) -> void:
+	if state == State.PLAYING:
+		step(delta, Input.get_vector("move_left", "move_right", "move_up", "move_down"))
+
+# One simulation entrypoint keeps pause, restart and headless testing deterministic.
+func step(delta: float, movement: Vector2) -> void:
+	if state != State.PLAYING:
+		return
+	player.tick(delta, movement, ARENA)
+	for enemy in enemies:
+		enemy.tick(delta, player.position)
+	for bullet in bullets.duplicate():
+		var hit: Chaser = bullet.tick(delta, enemies, ARENA)
+		if hit != null:
+			_remove_enemy(hit)
+			kills += 1
+		if bullet.spent:
+			bullets.erase(bullet)
+			bullet.free()
+	for enemy in enemies:
+		if player.position.distance_squared_to(enemy.position) <= pow(Survivor.RADIUS + Chaser.RADIUS, 2):
+			player.take_hit()
+			if player.health <= 0:
+				finish(false)
+				return
+	elapsed = minf(elapsed + delta, round_duration)
+	if elapsed >= round_duration:
+		finish(true)
+		return
+	shot_cooldown = maxf(0.0, shot_cooldown - delta)
+	if shot_cooldown <= 0.0:
+		var target := nearest_enemy()
+		if target != null:
+			_fire(target)
+			shot_cooldown = shot_interval
+	spawn_cooldown -= delta
+	if spawn_cooldown <= 0.0:
+		if enemies.size() < enemy_limit:
+			spawn_enemy()
+		spawn_cooldown = current_spawn_interval()
+	_update_hud()
+
+func start_run() -> void:
+	get_tree().paused = false
+	_clear_entities()
+	state = State.PLAYING
+	elapsed = 0.0
+	kills = 0
+	shot_cooldown = shot_interval
+	spawn_cooldown = 0.5
+	player.reset(ARENA.get_center())
+	overlay.hide()
+	_update_hud()
+
+func _clear_entities() -> void:
+	for bullet in bullets:
+		bullet.free()
+	for enemy in enemies:
+		enemy.free()
+	bullets.clear()
+	enemies.clear()
+
+func nearest_enemy() -> Chaser:
+	var closest: Chaser = null
+	var distance := INF
+	for enemy in enemies:
+		if not enemy.alive:
+			continue
+		var candidate := player.position.distance_squared_to(enemy.position)
+		if candidate < distance:
+			distance = candidate
+			closest = enemy
+	return closest
+
+func _fire(target: Chaser) -> void:
+	var bullet: Projectile = BULLET_SCENE.instantiate()
+	bullet.position = player.position
+	bullet.direction = player.position.direction_to(target.position)
+	if bullet.direction == Vector2.ZERO:
+		bullet.direction = Vector2.RIGHT
+	world.add_child(bullet)
+	bullets.append(bullet)
+
+func current_spawn_interval() -> float:
+	var tier := floori(elapsed / maxf(0.01, difficulty_step))
+	return maxf(minimum_spawn_interval, initial_spawn_interval - tier * spawn_interval_decrease)
+
+func spawn_enemy() -> Chaser:
+	if enemies.size() >= enemy_limit:
+		return null
+	var enemy: Chaser = ENEMY_SCENE.instantiate()
+	match rng.randi_range(0, 3):
+		0: enemy.position = Vector2(rng.randf_range(ARENA.position.x, ARENA.end.x), ARENA.position.y)
+		1: enemy.position = Vector2(ARENA.end.x, rng.randf_range(ARENA.position.y, ARENA.end.y))
+		2: enemy.position = Vector2(rng.randf_range(ARENA.position.x, ARENA.end.x), ARENA.end.y)
+		3: enemy.position = Vector2(ARENA.position.x, rng.randf_range(ARENA.position.y, ARENA.end.y))
+	world.add_child(enemy)
+	enemies.append(enemy)
+	return enemy
+
+func _remove_enemy(enemy: Chaser) -> void:
+	enemy.alive = false
+	enemies.erase(enemy)
+	enemy.free()
+
+func toggle_pause() -> void:
+	if state == State.PLAYING:
+		state = State.PAUSED
+		get_tree().paused = true
+		_show_overlay("TAKE A BREATH", "The arena can wait.\nYour run will continue exactly where you left it.", "RESUME")
+	elif state == State.PAUSED:
+		get_tree().paused = false
+		state = State.PLAYING
+		overlay.hide()
+
+func finish(won: bool) -> void:
+	state = State.WON if won else State.LOST
+	get_tree().paused = false
+	_update_hud()
+	var title := "SIGNAL SURVIVED" if won else "SIGNAL LOST"
+	var detail := "Survived %s   /   %d targets cleared\nOne more run?" % [_format_time(elapsed), kills]
+	_show_overlay(title, detail, "PLAY AGAIN")
+
+func _primary_pressed() -> void:
+	if state == State.PAUSED:
+		toggle_pause()
+	else:
+		start_run()
+
+func _show_overlay(title: String, description: String, action: String) -> void:
+	overlay_title.text = title
+	overlay_description.text = description
+	primary_button.text = action
+	secondary_button.visible = state == State.PAUSED
+	overlay.show()
+	primary_button.grab_focus()
+
+func _format_time(seconds: float) -> String:
+	var whole := maxi(0, ceili(seconds))
+	return "%02d:%02d" % [whole / 60, whole % 60]
+
+func _update_hud() -> void:
+	hud_health.text = "INTEGRITY   %d / %d" % [player.health, player.max_health]
+	hud_time.text = _format_time(round_duration - elapsed)
+	hud_kills.text = "%03d   CLEARED" % kills
+	progress.size.x = 1216.0 * elapsed / maxf(0.01, round_duration)
+
+func _label(text: String, at: Vector2, dimensions: Vector2, font_size: int, color: Color) -> Label:
+	var label := Label.new()
+	label.text = text
+	label.position = at
+	label.size = dimensions
+	label.add_theme_font_size_override("font_size", font_size)
+	label.add_theme_color_override("font_color", color)
+	return label
+
+func _style(color: Color, border: Color, radius: int = 12) -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = color
+	style.border_color = border
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(radius)
+	return style
+
+func _button(text: String, at: Vector2, callback: Callable) -> Button:
+	var button := Button.new()
+	button.text = text
+	button.position = at
+	button.size = Vector2(344, 50)
+	button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	button.add_theme_font_size_override("font_size", 18)
+	button.add_theme_color_override("font_color", Color("071b23"))
+	button.add_theme_color_override("font_hover_color", Color("071b23"))
+	button.add_theme_color_override("font_pressed_color", Color("071b23"))
+	button.add_theme_color_override("font_focus_color", Color("071b23"))
+	button.add_theme_stylebox_override("normal", _style(Color("a7edc7"), Color("a7edc7"), 8))
+	button.add_theme_stylebox_override("hover", _style(Color("cdfce2"), Color("cdfce2"), 8))
+	button.add_theme_stylebox_override("pressed", _style(Color("80c9a5"), Color("80c9a5"), 8))
+	button.add_theme_stylebox_override("focus", _style(Color(0, 0, 0, 0), Color("ffffff"), 8))
+	button.pressed.connect(callback)
+	return button
+
+func _build_ui() -> void:
+	var canvas := CanvasLayer.new()
+	add_child(canvas)
+	var ui := Control.new()
+	ui.size = Vector2(1280, 720)
+	ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	canvas.add_child(ui)
+	ui.add_child(_label("B R O M A T O", Vector2(32, 17), Vector2(280, 30), 24, Color("e4f1ff")))
+	ui.add_child(_label("FIRST CONTACT  /  PROTOTYPE 01", Vector2(33, 52), Vector2(320, 20), 12, Color("71859f")))
+	hud_health = _label("", Vector2(390, 29), Vector2(260, 35), 17, Color("77caff"))
+	ui.add_child(hud_health)
+	hud_time = _label("", Vector2(722, 17), Vector2(180, 50), 36, Color("f3f6eb"))
+	ui.add_child(hud_time)
+	hud_kills = _label("", Vector2(1010, 30), Vector2(238, 30), 17, Color("a7edc7"))
+	hud_kills.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	ui.add_child(hud_kills)
+	var track := ColorRect.new()
+	track.position = Vector2(32, 84)
+	track.size = Vector2(1216, 4)
+	track.color = Color("15273a")
+	track.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ui.add_child(track)
+	progress = ColorRect.new()
+	progress.position = Vector2(32, 84)
+	progress.size = Vector2(0, 4)
+	progress.color = Color("a7edc7")
+	progress.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ui.add_child(progress)
+	ui.add_child(_label("WASD / ARROWS  move", Vector2(32, 692), Vector2(400, 24), 12, Color("71859f")))
+	var hint := _label("AUTO FIRE   /   ESC pause", Vector2(860, 692), Vector2(388, 24), 12, Color("71859f"))
+	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	ui.add_child(hint)
+	overlay = Control.new()
+	overlay.size = Vector2(1280, 720)
+	ui.add_child(overlay)
+	var dim := ColorRect.new()
+	dim.size = overlay.size
+	dim.color = Color(0.015, 0.025, 0.045, 0.83)
+	overlay.add_child(dim)
+	var panel := Panel.new()
+	panel.position = Vector2(340, 142)
+	panel.size = Vector2(600, 454)
+	panel.add_theme_stylebox_override("panel", _style(Color("0d1b2d"), Color("2d4660"), 20))
+	overlay.add_child(panel)
+	var tag := _label("SURVIVAL SYSTEMS  /  001", Vector2(44, 30), Vector2(512, 28), 13, Color("a7edc7"))
+	panel.add_child(tag)
+	overlay_title = _label("", Vector2(44, 76), Vector2(512, 60), 38, Color("eef6ff"))
+	panel.add_child(overlay_title)
+	overlay_description = _label("", Vector2(44, 147), Vector2(512, 65), 17, Color("a7b9cf"))
+	overlay_description.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	panel.add_child(overlay_description)
+	panel.add_child(_label("01  MOVE     02  AUTO FIRE     03  SURVIVE 3:00", Vector2(44, 234), Vector2(512, 26), 13, Color("77caff")))
+	primary_button = _button("", Vector2(128, 290), _primary_pressed)
+	panel.add_child(primary_button)
+	secondary_button = _button("RESTART RUN", Vector2(128, 352), start_run)
+	panel.add_child(secondary_button)
+
+func _draw() -> void:
+	draw_style_box(_style(Color("0b1424"), Color("26374d"), 14), ARENA)
+	for x in range(64, 1248, 48):
+		draw_line(Vector2(x, 110), Vector2(x, 686), Color(0.2, 0.33, 0.48, 0.13))
+	for y in range(132, 688, 48):
+		draw_line(Vector2(34, y), Vector2(1246, y), Color(0.2, 0.33, 0.48, 0.13))
+	draw_circle(ARENA.get_center(), 130.0, Color(0.08, 0.2, 0.32, 0.12))
