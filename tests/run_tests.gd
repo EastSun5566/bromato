@@ -156,11 +156,164 @@ func _run() -> void:
 	fresh()
 	game.player.invulnerability_left = 200.0
 	game.spawn_cooldown = 0.5
+	var bounded := true
 	for i in range(10801):
+		while game.state == game.State.LEVEL_UP:
+			game.choose_upgrade(0)
 		var angle: float = float(i) / 60.0
 		game.step(1.0 / 60.0, Vector2(cos(angle), sin(angle)))
+		bounded = bounded and game.enemies.size() <= 100 and game.gems.size() <= 256 and game.bullets.size() <= 35
 	check(game.state == game.State.WON and game.elapsed == 180.0, "Full 10,801-step simulation reaches victory (synthetic immunity)")
-	check(game.enemies.size() <= 100 and game.bullets.size() <= 5 and game.kills > 0, "Full simulation exercises spawning, kills and bounded entity cleanup")
+	check(game.enemies.size() <= 100 and game.bullets.size() <= 35 and game.gems.size() <= 256 and game.kills > 0, "Full simulation exercises spawning, kills and bounded entity cleanup")
+	check(bounded and game.progression.level >= 3, "Full run keeps entity counts bounded at every step and earns at least two upgrades")
+	_test_progression()
 	game.free()
 	print("RESULT: %d checks, %d failures" % [checks, failures])
 	quit(1 if failures > 0 else 0)
+
+func grant(id: String) -> void:
+	# Fixture for testing each effect independent of random offer composition.
+	game.progression.offers.assign([id])
+	game.state = game.State.LEVEL_UP
+	paused = true
+	game.choose_upgrade(0)
+
+func _test_progression() -> void:
+	var model := RunProgression.new()
+	var random := RandomNumberGenerator.new()
+	random.seed = 42
+	model.add_xp(4)
+	check(not model.begin_level_up(random), "Four XP cannot meet first threshold")
+	model.add_xp(9)
+	check(model.begin_level_up(random) and model.level == 2 and model.xp == 8 and model.required_xp() == 8, "First threshold consumes five XP and retains overflow")
+	check(model.offers.size() == 3 and model.offers[0] != model.offers[1] and model.offers[1] != model.offers[2] and model.offers[0] != model.offers[2], "Three offers are distinct")
+	check(not model.begin_level_up(random) and not model.choose("unknown"), "Pending choice blocks another level and rejects invalid ID")
+	check(model.choose(model.offers[0]) and model.begin_level_up(random) and model.level == 3 and model.xp == 0 and model.required_xp() == 11, "Second threshold consumes eight XP without losing overflow")
+	for id: String in RunProgression.UPGRADES:
+		model.stacks[id] = RunProgression.UPGRADES[id].limit
+	model.stacks["magnet"] = 4
+	model.offers.clear()
+	model.add_xp(100)
+	check(model.begin_level_up(random) and model.offers == ["magnet"], "Only eligible option remains when others are capped")
+	check(model.choose("magnet") and model.is_maxed() and not model.begin_level_up(random), "All capped abilities stop level prompts")
+	check(not model.choose("magnet") and model.count("magnet") == 5, "Capped ability cannot be selected again")
+	var xp_before := model.xp
+	model.add_xp(100)
+	check(model.xp == xp_before, "MAX progression ignores new XP")
+	fresh()
+	var outside: ExperienceGem = game.drop_experience(game.player.position + Vector2(81, 0))
+	game.step(0.05, Vector2.ZERO)
+	check(not outside.attracted and outside.position.distance_to(game.player.position) == 81.0, "Gem outside base 80px radius stays still")
+	outside.position = game.player.position + Vector2(80, 0)
+	game.step(0.05, Vector2.ZERO)
+	check(outside.attracted and is_equal_approx(outside.position.distance_to(game.player.position), 56.0), "Gem at radius attracts at 480px/s")
+	game.player.position -= Vector2(100, 0)
+	game.step(0.05, Vector2.ZERO)
+	check(is_equal_approx(outside.position.distance_to(game.player.position), 132.0), "Attracted gem keeps tracking after player leaves radius")
+	game.step(1.0, Vector2.ZERO)
+	check(game.gems.is_empty() and game.progression.xp == 1, "Collected gem disappears and awards XP once")
+	game.step(1.0, Vector2.ZERO)
+	check(game.progression.xp == 1, "Collected gem cannot award XP again")
+	fresh()
+	for i in range(256):
+		game.drop_experience(Vector2(50 + i * 3, 120))
+	var nearest: ExperienceGem = game.gems[120]
+	var merged: ExperienceGem = game.drop_experience(nearest.position + Vector2(0, 1), 7)
+	var total := 0
+	for gem: ExperienceGem in game.gems:
+		total += gem.value
+	check(game.gems.size() == 256 and merged == nearest and nearest.value == 8 and total == 263, "Drop cap merges into nearest gem preserving all XP")
+	fresh()
+	game.drop_experience(game.player.position, 13)
+	game.step(0.01, Vector2.ZERO)
+	check(game.state == game.State.LEVEL_UP and paused and game.upgrade_overlay.visible and not game.overlay.visible, "Collected XP opens separate level-up overlay")
+	check(game.progression.level == 2 and game.progression.xp == 8 and game.upgrade_buttons[0].has_focus(), "Level-up retains overflow and focuses first card")
+	var frozen_gem: ExperienceGem = game.drop_experience(game.player.position + Vector2(50, 0))
+	var enemy: Chaser = target(game.player.position + Vector2(200, 0))
+	game._fire(enemy)
+	var bullet: Projectile = game.bullets[0]
+	var snapshot: Array = [game.elapsed, game.player.position, enemy.position, bullet.position, bullet.age, frozen_gem.position, game.shot_cooldown, game.spawn_cooldown, game.player.invulnerability_left]
+	var escape := InputEventAction.new()
+	escape.action = "pause_run"
+	escape.pressed = true
+	game._unhandled_input(escape)
+	game.step(3.0, Vector2.ONE)
+	check(game.state == game.State.LEVEL_UP and paused, "Escape cannot dismiss upgrade selection")
+	check(snapshot == [game.elapsed, game.player.position, enemy.position, bullet.position, bullet.age, frozen_gem.position, game.shot_cooldown, game.spawn_cooldown, game.player.invulnerability_left], "Level-up freezes combat, drops, cooldowns and invulnerability")
+	game.choose_upgrade(-1)
+	game.choose_upgrade(3)
+	check(game.progression.level == 2 and game.progression.stacks.is_empty(), "Invalid card indices do not apply an upgrade")
+	game.upgrade_buttons[0].pressed.emit()
+	check(game.state == game.State.LEVEL_UP and paused and game.progression.level == 3 and game.progression.xp == 0, "Overflow opens next selection without resuming battle")
+	game.upgrade_buttons[0].pressed.emit()
+	check(game.state == game.State.PLAYING and not paused and not game.upgrade_overlay.visible, "Last selection resumes battle")
+	fresh()
+	game.drop_experience(game.player.position)
+	game.toggle_pause()
+	game.step(1.0, Vector2.ZERO)
+	check(game.gems.size() == 1 and game.progression.xp == 0, "Ordinary pause also blocks XP pickup")
+	fresh()
+	game.shot_cooldown = 0.5
+	grant("rapid_fire")
+	check(is_equal_approx(game.progression.firing_interval(game.shot_interval), 0.425) and is_equal_approx(game.shot_cooldown, 0.425) and game.bullets.is_empty(), "Rapid Fire clamps cooldown without an extra shot")
+	for i in range(5):
+		grant("rapid_fire")
+	check(is_equal_approx(game.progression.firing_interval(game.shot_interval), 0.5 * pow(0.85, 6)), "Rapid Fire stacks multiplicatively")
+	fresh()
+	grant("fleet_feet")
+	check(is_equal_approx(game.player.speed, 286.0), "Fleet Feet adds ten percent of base speed")
+	grant("fleet_feet")
+	check(is_equal_approx(game.player.speed, 312.0), "Fleet Feet adds base percentage rather than compounding")
+	fresh()
+	game.player.health = 2
+	grant("vitality")
+	check(game.player.max_health == 6 and game.player.health == 3, "Vitality adds one maximum health and heals exactly one")
+	fresh()
+	grant("vitality")
+	check(game.player.health == 6 and game.player.max_health == 6, "Vitality also heals at previous full health")
+	fresh()
+	var magnet_gem: ExperienceGem = game.drop_experience(game.player.position + Vector2(100, 0))
+	grant("magnet")
+	game.step(0.01, Vector2.ZERO)
+	check(game.progression.pickup_radius() == 110.0 and magnet_gem.attracted, "Magnet extends real pickup range by 30px")
+	fresh()
+	enemy = target(game.player.position + Vector2(300, 0))
+	grant("split_shot")
+	game._fire(enemy)
+	check(game.bullets.size() == 2 and is_equal_approx(rad_to_deg(game.bullets[0].direction.angle()), -8.0) and is_equal_approx(rad_to_deg(game.bullets[1].direction.angle()), 8.0), "Split Shot creates symmetric +/-8 degree double shot")
+	game._clear_entities()
+	enemy = target(game.player.position + Vector2(300, 0))
+	grant("split_shot")
+	game._fire(enemy)
+	check(game.bullets.size() == 3 and is_equal_approx(rad_to_deg(game.bullets[0].direction.angle()), -12.0) and is_zero_approx(game.bullets[1].direction.angle()) and is_equal_approx(rad_to_deg(game.bullets[2].direction.angle()), 12.0), "Second Split Shot creates -12/0/+12 degree triple shot")
+	game._clear_entities()
+	var origin: Vector2 = game.player.position
+	for angle in [-12.0, 0.0, 12.0]:
+		target(origin + Vector2.RIGHT.rotated(deg_to_rad(angle)) * 200)
+	game._fire(game.enemies[1])
+	game.shot_cooldown = 10.0
+	game.step(0.4, Vector2.ZERO)
+	check(game.kills == 3 and game.enemies.is_empty() and game.bullets.is_empty() and game.gems.size() == 3, "Each triple-shot projectile independently kills and drops one XP")
+	for id in ["rapid_fire", "fleet_feet", "vitality", "magnet"]:
+		grant(id)
+	game.start_run()
+	check(game.progression.level == 1 and game.progression.xp == 0 and game.progression.stacks.is_empty() and game.progression.offers.is_empty(), "Restart resets all progression and pending choices")
+	check(game.gems.is_empty() and game.bullets.is_empty() and game.enemies.is_empty() and game.player.speed == 260.0 and game.player.max_health == 5 and game.player.health == 5 and game.progression.pickup_radius() == 80 and game.progression.projectile_count() == 1 and game.shot_cooldown == 0.5 and not paused, "Restart restores all baseline stats, clears entities and unpauses")
+	fresh()
+	game.player.health = 1
+	target(game.player.position)
+	game.drop_experience(game.player.position, 13)
+	game.elapsed = 179.99
+	game.step(0.02, Vector2.ZERO)
+	check(game.state == game.State.LOST and game.progression.level == 1 and game.progression.xp == 0, "Death takes priority over victory and level-up")
+	fresh()
+	game.drop_experience(game.player.position, 13)
+	game.elapsed = 179.99
+	game.step(0.02, Vector2.ZERO)
+	check(game.state == game.State.WON and game.progression.level == 1 and game.progression.xp == 0, "Victory takes priority over XP collection and level-up")
+	fresh()
+	for id: String in RunProgression.UPGRADES:
+		game.progression.stacks[id] = RunProgression.UPGRADES[id].limit
+	game.drop_experience(game.player.position, 100)
+	game.step(0.01, Vector2.ZERO)
+	check(game.state == game.State.PLAYING and game.gems.is_empty() and game.hud_xp.text.ends_with("MAX"), "All-max HUD stays playable and collects gems without prompts")

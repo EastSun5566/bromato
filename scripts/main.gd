@@ -1,9 +1,11 @@
 extends Node2D
 
-enum State { MENU, PLAYING, PAUSED, WON, LOST }
+enum State { MENU, PLAYING, PAUSED, WON, LOST, LEVEL_UP }
 const PLAYER_SCENE := preload("res://scenes/player.tscn")
 const ENEMY_SCENE := preload("res://scenes/enemy.tscn")
 const BULLET_SCENE := preload("res://scenes/bullet.tscn")
+const GEM_SCENE := preload("res://scenes/experience.tscn")
+const GEM_LIMIT := 256
 const ARENA := Rect2(32, 108, 1216, 580)
 
 @export var round_duration: float = 180.0
@@ -21,6 +23,15 @@ var shot_cooldown: float = 0.0
 var spawn_cooldown: float = 0.0
 var enemies: Array[Chaser] = []
 var bullets: Array[Projectile] = []
+var gems: Array[ExperienceGem] = []
+var progression := RunProgression.new()
+var base_player_speed: float
+var base_max_health: int
+var upgrade_overlay: Control
+var upgrade_title: Label
+var upgrade_buttons: Array[Button] = []
+var hud_xp: Label
+var xp_fill: ColorRect
 var player: Survivor
 var world: Node2D
 var rng := RandomNumberGenerator.new()
@@ -44,8 +55,10 @@ func _ready() -> void:
 	player = PLAYER_SCENE.instantiate()
 	world.add_child(player)
 	player.visible = false
+	base_player_speed = player.speed
+	base_max_health = player.max_health
 	_build_ui()
-	_show_overlay("FIRST CONTACT", "A three-minute survival experiment.\nMove. Keep your distance. Your weapon does the rest.", "BEGIN RUN")
+	_show_overlay("FIRST CONTACT", "Collect XP. Choose your upgrades.\nSurvive three minutes. Make this run your own.", "BEGIN RUN")
 	_update_hud()
 
 func _register_input() -> void:
@@ -87,6 +100,7 @@ func step(delta: float, movement: Vector2) -> void:
 	for bullet in bullets.duplicate():
 		var hit: Chaser = bullet.tick(delta, enemies, ARENA)
 		if hit != null:
+			drop_experience(hit.position)
 			_remove_enemy(hit)
 			kills += 1
 		if bullet.spent:
@@ -102,12 +116,19 @@ func step(delta: float, movement: Vector2) -> void:
 	if elapsed >= round_duration:
 		finish(true)
 		return
+	for gem: ExperienceGem in gems.duplicate():
+		if gem.tick(delta, player.position, progression.pickup_radius()):
+			progression.add_xp(gem.value)
+			gems.erase(gem)
+			gem.free()
+	if _begin_level_up():
+		return
 	shot_cooldown = maxf(0.0, shot_cooldown - delta)
 	if shot_cooldown <= 0.0:
 		var target := nearest_enemy()
 		if target != null:
 			_fire(target)
-			shot_cooldown = shot_interval
+			shot_cooldown = progression.firing_interval(shot_interval)
 	spawn_cooldown -= delta
 	if spawn_cooldown <= 0.0:
 		if enemies.size() < enemy_limit:
@@ -118,10 +139,14 @@ func step(delta: float, movement: Vector2) -> void:
 func start_run() -> void:
 	get_tree().paused = false
 	_clear_entities()
+	progression = RunProgression.new()
+	player.speed = base_player_speed
+	player.max_health = base_max_health
+	upgrade_overlay.hide()
 	state = State.PLAYING
 	elapsed = 0.0
 	kills = 0
-	shot_cooldown = shot_interval
+	shot_cooldown = progression.firing_interval(shot_interval)
 	spawn_cooldown = 0.5
 	player.reset(ARENA.get_center())
 	overlay.hide()
@@ -132,6 +157,9 @@ func _clear_entities() -> void:
 		bullet.free()
 	for enemy in enemies:
 		enemy.free()
+	for gem in gems:
+		gem.free()
+	gems.clear()
 	bullets.clear()
 	enemies.clear()
 
@@ -148,13 +176,97 @@ func nearest_enemy() -> Chaser:
 	return closest
 
 func _fire(target: Chaser) -> void:
-	var bullet: Projectile = BULLET_SCENE.instantiate()
-	bullet.position = player.position
-	bullet.direction = player.position.direction_to(target.position)
-	if bullet.direction == Vector2.ZERO:
-		bullet.direction = Vector2.RIGHT
-	world.add_child(bullet)
-	bullets.append(bullet)
+	var aim := player.position.direction_to(target.position)
+	if aim == Vector2.ZERO:
+		aim = Vector2.RIGHT
+	var angles: Array[float] = [0.0]
+	match progression.projectile_count():
+		2: angles = [-8.0, 8.0]
+		3: angles = [-12.0, 0.0, 12.0]
+	for angle in angles:
+		var bullet: Projectile = BULLET_SCENE.instantiate()
+		bullet.position = player.position
+		bullet.direction = aim.rotated(deg_to_rad(angle))
+		world.add_child(bullet)
+		bullets.append(bullet)
+
+func drop_experience(at: Vector2, amount: int = 1) -> ExperienceGem:
+	if gems.size() >= GEM_LIMIT:
+		var closest: ExperienceGem = gems[0]
+		for gem in gems:
+			if gem.position.distance_squared_to(at) < closest.position.distance_squared_to(at):
+				closest = gem
+		closest.value += amount
+		return closest
+	var gem: ExperienceGem = GEM_SCENE.instantiate()
+	gem.position = at
+	gem.value = amount
+	world.add_child(gem)
+	gems.append(gem)
+	return gem
+
+func _begin_level_up() -> bool:
+	if not progression.begin_level_up(rng):
+		return false
+	state = State.LEVEL_UP
+	get_tree().paused = true
+	overlay.hide()
+	upgrade_title.text = "LEVEL %02d  /  CHOOSE YOUR EDGE" % progression.level
+	for i in range(upgrade_buttons.size()):
+		var button := upgrade_buttons[i]
+		button.visible = i < progression.offers.size()
+		if button.visible:
+			var id := progression.offers[i]
+			button.text = "%s\n\n%s\n\nSTACK %d / %d" % [RunProgression.UPGRADES[id].name, _upgrade_description(id), progression.count(id) + 1, RunProgression.UPGRADES[id].limit]
+	var visible_count := progression.offers.size()
+	for i in range(visible_count):
+		var button := upgrade_buttons[i]
+		var previous := upgrade_buttons[(i + visible_count - 1) % visible_count].get_path()
+		var next := upgrade_buttons[(i + 1) % visible_count].get_path()
+		button.focus_neighbor_left = previous
+		button.focus_neighbor_top = previous
+		button.focus_previous = previous
+		button.focus_neighbor_right = next
+		button.focus_neighbor_bottom = next
+		button.focus_next = next
+	upgrade_overlay.show()
+	upgrade_buttons[0].grab_focus()
+	_update_hud()
+	return true
+
+func choose_upgrade(index: int) -> void:
+	if state != State.LEVEL_UP or index < 0 or index >= progression.offers.size():
+		return
+	var id := progression.offers[index]
+	if not progression.choose(id):
+		return
+	player.speed = progression.movement_speed(base_player_speed)
+	player.max_health = base_max_health + progression.count("vitality")
+	if id == "vitality":
+		player.health = mini(player.max_health, player.health + 1)
+		player.health_changed.emit(player.health)
+	shot_cooldown = minf(shot_cooldown, progression.firing_interval(shot_interval))
+	if _begin_level_up():
+		return
+	upgrade_overlay.hide()
+	get_tree().paused = false
+	state = State.PLAYING
+	_update_hud()
+
+func _upgrade_description(id: String) -> String:
+	match id:
+		"rapid_fire":
+			var current := progression.firing_interval(shot_interval)
+			return "Shot interval\n%.3fs  >  %.3fs" % [current, current * 0.85]
+		"split_shot":
+			return "Projectiles per shot\n%d  >  %d" % [progression.projectile_count(), progression.projectile_count() + 1]
+		"fleet_feet":
+			return "Movement speed\n%.0f  >  %.0f px/s" % [player.speed, player.speed + base_player_speed * 0.1]
+		"vitality":
+			return "Max health  %d  >  %d\nRestore 1 health" % [player.max_health, player.max_health + 1]
+		"magnet":
+			return "Pickup radius\n%.0f  >  %.0f px" % [progression.pickup_radius(), progression.pickup_radius() + 30.0]
+	return ""
 
 func current_spawn_interval() -> float:
 	var tier := floori(elapsed / maxf(0.01, difficulty_step))
@@ -191,12 +303,16 @@ func toggle_pause() -> void:
 func finish(won: bool) -> void:
 	state = State.WON if won else State.LOST
 	get_tree().paused = false
+	upgrade_overlay.hide()
+	progression.offers.clear()
 	_update_hud()
 	var title := "SIGNAL SURVIVED" if won else "SIGNAL LOST"
-	var detail := "Survived %s   /   %d targets cleared\nOne more run?" % [_format_time(elapsed), kills]
+	var detail := "Survived %s  /  %d cleared  /  Level %d\nOne more run?" % [_format_time(elapsed), kills, progression.level]
 	_show_overlay(title, detail, "PLAY AGAIN")
 
 func _primary_pressed() -> void:
+	if state == State.LEVEL_UP:
+		return
 	if state == State.PAUSED:
 		toggle_pause()
 	else:
@@ -218,6 +334,8 @@ func _update_hud() -> void:
 	hud_health.text = "INTEGRITY   %d / %d" % [player.health, player.max_health]
 	hud_time.text = _format_time(round_duration - elapsed)
 	hud_kills.text = "%03d   CLEARED" % kills
+	hud_xp.text = "LEVEL %02d  /  %s" % [progression.level, "MAX" if progression.is_maxed() else "%d / %d XP" % [progression.xp, progression.required_xp()]]
+	xp_fill.size.x = 430.0 * (1.0 if progression.is_maxed() else clampf(float(progression.xp) / progression.required_xp(), 0.0, 1.0))
 	progress.size.x = 1216.0 * elapsed / maxf(0.01, round_duration)
 
 func _label(text: String, at: Vector2, dimensions: Vector2, font_size: int, color: Color) -> Label:
@@ -263,7 +381,7 @@ func _build_ui() -> void:
 	ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	canvas.add_child(ui)
 	ui.add_child(_label("B R O M A T O", Vector2(32, 17), Vector2(280, 30), 24, Color("e4f1ff")))
-	ui.add_child(_label("FIRST CONTACT  /  PROTOTYPE 01", Vector2(33, 52), Vector2(320, 20), 12, Color("71859f")))
+	ui.add_child(_label("GROWTH LOOP  /  PROTOTYPE 02", Vector2(33, 52), Vector2(320, 20), 12, Color("71859f")))
 	hud_health = _label("", Vector2(390, 29), Vector2(260, 35), 17, Color("77caff"))
 	ui.add_child(hud_health)
 	hud_time = _label("", Vector2(722, 17), Vector2(180, 50), 36, Color("f3f6eb"))
@@ -283,10 +401,26 @@ func _build_ui() -> void:
 	progress.color = Color("a7edc7")
 	progress.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	ui.add_child(progress)
-	ui.add_child(_label("WASD / ARROWS  move", Vector2(32, 692), Vector2(400, 24), 12, Color("71859f")))
+	ui.add_child(_label("WASD / ARROWS  move", Vector2(32, 692), Vector2(280, 24), 12, Color("71859f")))
 	var hint := _label("AUTO FIRE   /   ESC pause", Vector2(860, 692), Vector2(388, 24), 12, Color("71859f"))
 	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	ui.add_child(hint)
+	hud_xp = _label("", Vector2(400, 687), Vector2(480, 22), 12, Color("a7edc7"))
+	hud_xp.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	ui.add_child(hud_xp)
+	var xp_track := ColorRect.new()
+	xp_track.position = Vector2(425, 713)
+	xp_track.size = Vector2(430, 3)
+	xp_track.color = Color("203b36")
+	xp_track.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ui.add_child(xp_track)
+	xp_fill = ColorRect.new()
+	xp_fill.position = xp_track.position
+	xp_fill.size = Vector2(0, 3)
+	xp_fill.color = Color("9cf2bb")
+	xp_fill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ui.add_child(xp_fill)
+	_build_upgrade_ui(ui)
 	overlay = Control.new()
 	overlay.size = Vector2(1280, 720)
 	ui.add_child(overlay)
@@ -311,6 +445,27 @@ func _build_ui() -> void:
 	panel.add_child(primary_button)
 	secondary_button = _button("RESTART RUN", Vector2(128, 352), start_run)
 	panel.add_child(secondary_button)
+
+func _build_upgrade_ui(ui: Control) -> void:
+	upgrade_overlay = Control.new()
+	upgrade_overlay.size = Vector2(1280, 720)
+	ui.add_child(upgrade_overlay)
+	var dim := ColorRect.new()
+	dim.size = upgrade_overlay.size
+	dim.color = Color(0.015, 0.025, 0.045, 0.94)
+	upgrade_overlay.add_child(dim)
+	upgrade_title = _label("", Vector2(120, 155), Vector2(1040, 60), 32, Color("eef6ff"))
+	upgrade_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	upgrade_overlay.add_child(upgrade_title)
+	var hint := _label("Choose one. Every upgrade lasts for this run.\nARROWS + ENTER  /  CLICK TO SELECT", Vector2(120, 225), Vector2(1040, 60), 17, Color("a7b9cf"))
+	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	upgrade_overlay.add_child(hint)
+	for i in range(3):
+		var button := _button("", Vector2(154 + i * 332, 324), choose_upgrade.bind(i))
+		button.size = Vector2(308, 220)
+		upgrade_overlay.add_child(button)
+		upgrade_buttons.append(button)
+	upgrade_overlay.hide()
 
 func _draw() -> void:
 	draw_style_box(_style(Color("0b1424"), Color("26374d"), 14), ARENA)

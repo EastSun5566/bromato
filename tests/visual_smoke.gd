@@ -27,9 +27,31 @@ func _run() -> void:
 	game.start_run()
 	game.rng.seed = 5566
 	for i in range(1500):
+		while game.state == game.State.LEVEL_UP:
+			game.choose_upgrade(0)
 		var angle: float = float(i) / 140.0
 		game.step(1.0 / 60.0, Vector2(cos(angle), sin(angle)))
+	while game.state == game.State.LEVEL_UP:
+		game.choose_upgrade(0)
 	await capture("gameplay.png")
+	game.drop_experience(game.player.position, game.progression.required_xp())
+	game.step(0.01, Vector2.ZERO)
+	assert(game.state == game.State.LEVEL_UP)
+	await capture("upgrade.png")
+	await tap(KEY_RIGHT)
+	if not game.upgrade_buttons[1].has_focus():
+		push_error("Keyboard right did not focus next upgrade card")
+		quit(1)
+		return
+	var selected: String = game.progression.offers[1]
+	var before: int = game.progression.count(selected)
+	await tap(KEY_ENTER)
+	if game.progression.count(selected) != before + 1 or game.state != game.State.PLAYING:
+		push_error("Enter did not select the focused upgrade")
+		quit(1)
+		return
+	print("PASS: rendered upgrade menu supports arrow focus and Enter selection")
+	await capture("upgraded-gameplay.png")
 	game.toggle_pause()
 	await capture("pause.png")
 	game.toggle_pause()
@@ -42,3 +64,15 @@ func _run() -> void:
 	await capture("defeat.png")
 	game.free()
 	quit()
+
+func tap(key: Key) -> void:
+	var event := InputEventKey.new()
+	event.keycode = key
+	event.physical_keycode = key
+	event.pressed = true
+	root.push_input(event)
+	await process_frame
+	event = event.duplicate()
+	event.pressed = false
+	root.push_input(event)
+	await process_frame
