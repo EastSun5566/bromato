@@ -2,6 +2,18 @@
 
 使用 **Godot 4.6.3 stable、GDScript 與 Compatibility renderer** 製作。每局三波，每波 60 秒。前兩波結束可用擊殺賺到的金幣補血或強化。
 
+## 在瀏覽器玩
+
+Web 版沿用同一個 Godot 專案，使用 **WebAssembly、WebGL 2 和單執行緒匯出**。以桌面瀏覽器和鍵盤遊玩。
+
+解壓 `Bromato-Web.zip`，在含有 `index.html` 的目錄執行下方指令，再開啟 [http://localhost:3000](http://localhost:3000)。
+
+```sh
+python3 -m http.server 3000 --bind 127.0.0.1
+```
+
+遊戲需要透過 HTTP 或 HTTPS 載入。上傳到靜態網站時，將匯出的所有檔案放在同一目錄，並確認伺服器以 `application/wasm` 提供 `.wasm`。單執行緒版可使用一般靜態託管。
+
 ## 在 Mac 上玩
 
 ### 方式一：Godot 專案（建議）
@@ -104,6 +116,13 @@ macOS 匯出使用與引擎相符的 **4.6.3.stable export templates**；可在 
 ```sh
 mkdir -p builds
 godot --headless --path . --export-release macOS builds/Bromato-macOS.zip
+```
+
+安裝同版本的官方匯出模板後，也能在專案根目錄重新匯出 Web 版。
+
+```sh
+mkdir -p builds/web
+godot --headless --path . --export-release Web builds/web/index.html
 ```
 
 有圖形顯示環境時，可選擇執行以下腳本，擷取各階段畫面，並用方向鍵與 Enter 測試選升級、購物和開始下一波。

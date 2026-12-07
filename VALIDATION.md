@@ -25,6 +25,12 @@
 - 由真人通過兩間商店並打完第三波，再重新開始。確認購買、跳過與跨波效果，並記錄當時的金幣餘額、生命、購買選擇和難度感受。
 - macOS 包未簽章、未公證，並非 Steam 發行版本；未使用 Apple 開發者憑證。
 
+## WebAssembly 匯出
+
+- Godot 4.6.3 Web release 匯出成功，ZIP 完整性通過。以標準 HTTP 靜態伺服器提供遊戲，Chromium 154 成功以 `application/wasm` 載入單執行緒版本，無需跨來源隔離。
+- 瀏覽器自動化確認主選單可見、滑鼠可開始、方向鍵可移動角色、Esc 可暫停、Enter 可恢復，測試期間無頁面錯誤。Godot 的 110 項遊戲規則檢查也全數通過。
+- Safari、Firefox 和行動裝置尚待各自實測。
+
 Linux dummy display 不支援 V-Sync 切換，因此圖形檢查有一則對應的 driver warning，不影響上述渲染結果。無音效為原型既定範圍。
 
 重現命令及 Mac 驗收清單見 `README.md`。測試／匯出日誌保存在忽略的 `builds/` 目錄。
