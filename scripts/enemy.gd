@@ -5,9 +5,13 @@ const RADIUS := 14.0
 @export var speed: float = 88.0
 var alive: bool = true
 
-func tick(delta: float, target: Vector2) -> void:
+func tick(delta: float, target: Vector2, _arena: Rect2) -> void:
 	velocity = position.direction_to(target) * speed
 	position += velocity * delta
+
+func touches_player(at: Vector2, player_radius: float) -> bool:
+	var reach := RADIUS + player_radius
+	return position.distance_squared_to(at) <= reach * reach
 
 func _draw() -> void:
 	draw_circle(Vector2.ZERO, RADIUS + 4.0, Color(1.0, 0.15, 0.25, 0.10))

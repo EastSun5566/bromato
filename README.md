@@ -12,6 +12,8 @@ Open `project.godot` in the standard edition of Godot 4.6.3 and press **F5**.
 
 Each run starts with the **Pulse Blaster**. Buy the **Arc Ring** for 8 coins at either shop to equip a second weapon that clears up to three nearby enemies at a time.
 
+Orange **Dashers** appear in waves two and three. When you see an orange path, move sideways before the dash, or intercept it with a ready Arc Ring.
+
 ## Build the Web version
 
 Install the matching export templates in **Editor → Manage Export Templates**, then run these commands from the repository root.

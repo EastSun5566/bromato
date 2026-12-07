@@ -162,6 +162,8 @@ func _run() -> void:
 	_test_progression()
 	_test_shop()
 	_test_arc_ring()
+	_test_dasher_schedule()
+	_test_dasher_combat()
 	game.free()
 	print("RESULT: %d checks, %d failures" % [checks, failures])
 	quit(1 if failures > 0 else 0)
@@ -347,6 +349,7 @@ func _test_full_run(buy_ring: bool) -> void:
 	check(game.state == game.State.WON and game.elapsed == 180.0 and game.wave == 3, "Full three-wave simulation reaches victory (synthetic immunity)")
 	check(shops == 2 and game.arc_equipped == buy_ring and spent == (20 if buy_ring else 24) and game.coins == game.kills - spent, "Full run buys gear with earned coins at both shops, Arc Ring route: %s" % buy_ring)
 	check((ring_hits > 0) == buy_ring, "Arc Ring attacks only on the dual-weapon route")
+	check(game.next_dasher_index == 5, "Full run consumes every scheduled wave-three Dasher slot")
 	check(bounded and game.progression.level >= 3 and game.kills > 0, "Full run keeps entity counts bounded at every step and earns at least two levels")
 
 func _test_shop() -> void:
@@ -508,3 +511,124 @@ func _test_arc_ring() -> void:
 	target(game.player.position)
 	game.step(0.01, Vector2.ZERO)
 	check(game.state == game.State.LOST, "An exhausted Arc does not prevent contact damage")
+
+func _dashers_alive() -> int:
+	var count := 0
+	for enemy in game.enemies:
+		if enemy is Dasher:
+			count += 1
+	return count
+
+func _test_dasher_schedule() -> void:
+	fresh()
+	game.step(59.0, Vector2.ZERO)
+	check(_dashers_alive() == 0 and game.next_dasher_index == 0, "Wave one has no Dasher slots")
+	finish_current_wave()
+	game.start_next_wave()
+	game.spawn_cooldown = 10000.0
+	game.shot_cooldown = 10000.0
+	for time in [12.0, 30.0, 48.0]:
+		var before: int = _dashers_alive()
+		game.wave_elapsed = time - 0.02
+		game.step(0.01, Vector2.ZERO)
+		check(_dashers_alive() == before, "Wave two has no early spawn at %ss" % time)
+		game.step(0.011, Vector2.ZERO)
+		check(_dashers_alive() == before + 1, "Wave two spawns a Dasher at %ss" % time)
+		var enemy: Dasher = game.enemies.back()
+		check(enemy.position.x == game.ARENA.position.x or enemy.position.x == game.ARENA.end.x or enemy.position.y == game.ARENA.position.y or enemy.position.y == game.ARENA.end.y, "Dasher spawns on the arena edge")
+	finish_current_wave()
+	check(game.enemies.is_empty() and game.kills == 0 and game.coins == 0, "Wave cleanup removes Dashers without rewards")
+	game.start_next_wave()
+	check(game.next_dasher_index == 0, "Wave transition resets the spawn schedule")
+	game.spawn_cooldown = 10000.0
+	game.shot_cooldown = 10000.0
+	for time in [8.0, 20.0, 32.0, 44.0, 56.0]:
+		var before: int = _dashers_alive()
+		game.wave_elapsed = time - 0.02
+		game.step(0.01, Vector2.ZERO)
+		check(_dashers_alive() == before, "Wave three has no early spawn at %ss" % time)
+		game.step(0.011, Vector2.ZERO)
+		check(_dashers_alive() == before + 1, "Wave three spawns a Dasher at %ss" % time)
+	fresh()
+	game.wave = 2
+	for i in range(99):
+		target(game.player.position + Vector2(500, 0))
+	game.wave_elapsed = 11.99
+	game.spawn_cooldown = 0.0
+	game.step(0.02, Vector2.ZERO)
+	check(game.enemies.size() == 100 and _dashers_alive() == 1, "Dasher takes the final slot before a normal spawn")
+	game.wave_elapsed = 29.99
+	game.step(0.02, Vector2.ZERO)
+	check(game.enemies.size() == 100 and game.next_dasher_index == 2, "Full arena consumes the scheduled spawn without exceeding the cap")
+	game._defeat_enemy(game.enemies[0])
+	game.step(0.02, Vector2.ZERO)
+	check(_dashers_alive() == 1, "Skipped Dasher does not spawn when a slot opens")
+	game.start_run()
+	check(game.next_dasher_index == 0 and game.enemies.is_empty(), "Retry clears Dashers and their schedule")
+
+func _place_dasher(at: Vector2) -> Dasher:
+	var enemy: Dasher = game.spawn_enemy(game.DASHER_SCENE)
+	enemy.position = at
+	return enemy
+
+func _test_dasher_combat() -> void:
+	fresh()
+	game.shot_cooldown = 10000.0
+	var center: Vector2 = game.player.position
+	var enemy := _place_dasher(center - Vector2(241, 0))
+	game.step(0.1, Vector2.ZERO)
+	check(enemy.phase == Dasher.Phase.CHASE and is_equal_approx(enemy.position.distance_to(center), 230.0), "Dasher approaches at 110 px/s before the trigger")
+	game.step(0.01, Vector2.ZERO)
+	var start := enemy.position
+	var aim := enemy.dash_end
+	check(enemy.phase == Dasher.Phase.WINDUP and enemy.locked_direction == Vector2.RIGHT and is_equal_approx(enemy.phase_left, 0.65), "At 230px Dasher locks a straight path and starts a full 0.65s warning")
+	game.toggle_pause()
+	game.step(1.0, Vector2.ZERO)
+	check(enemy.phase == Dasher.Phase.WINDUP and is_equal_approx(enemy.phase_left, 0.65), "Pause freezes the Dasher warning")
+	game.toggle_pause()
+	game.step(0.3, Vector2.DOWN)
+	check(enemy.position == start and enemy.dash_end == aim and game.player.position.y > center.y, "Moving across the warning does not redirect it")
+	game.step(0.35, Vector2.ZERO)
+	check(enemy.phase == Dasher.Phase.DASH and enemy.position == start, "Dasher stays still until the warning has elapsed")
+	game.step(0.2, Vector2.ZERO)
+	check(enemy.phase == Dasher.Phase.DASH and is_equal_approx(enemy.position.distance_to(start), 88.0), "Dasher moves at 440 px/s along the locked path")
+	game.step(0.25, Vector2.ZERO)
+	check(enemy.position.is_equal_approx(aim) and enemy.phase == Dasher.Phase.RECOVER and game.player.health == 5, "Sidestep avoids the full straight dash")
+	game.step(0.89, Vector2.ZERO)
+	check(enemy.phase == Dasher.Phase.RECOVER and enemy.position.is_equal_approx(aim), "Dasher is stationary during recovery")
+	game.step(0.011, Vector2.ZERO)
+	check(enemy.phase == Dasher.Phase.CHASE, "Dasher resumes pursuit after 0.9s recovery")
+
+	fresh()
+	game.shot_cooldown = 10000.0
+	game.player.position = Vector2(48, 250)
+	enemy = _place_dasher(Vector2(85, 250))
+	game.step(0.01, Vector2.ZERO)
+	check(enemy.dash_end.x == game.ARENA.position.x and enemy.dash_end.y == 250.0, "Warning ends at the first arena wall")
+	game.player.position.y += 120.0
+	game.step(0.8, Vector2.ZERO)
+	check(enemy.phase == Dasher.Phase.RECOVER and enemy.position.x == game.ARENA.position.x, "Wall ends the dash early without crossing the boundary")
+
+	for attack in ["none", "pulse", "arc"]:
+		fresh()
+		game.shot_cooldown = 10000.0
+		center = game.player.position
+		enemy = _place_dasher(center - Vector2(80, 0))
+		game.step(0.01, Vector2.ZERO)
+		game.step(0.65, Vector2.ZERO)
+		if attack == "pulse":
+			var bullet: Projectile
+			game._fire(enemy)
+			bullet = game.bullets.back()
+			bullet.position = center + Vector2(100, 0)
+			bullet.direction = Vector2.LEFT
+		elif attack == "arc":
+			game.arc_equipped = true
+		game.step(0.32, Vector2.ZERO)
+		if attack == "none":
+			check(enemy.position.distance_to(center) > 30.0 and game.player.health == 4 and is_equal_approx(game.player.invulnerability_left, 0.75), "Swept dash hits once even when its endpoint has passed the player")
+		else:
+			var awarded_xp: int = game.progression.xp
+			for gem in game.gems:
+				awarded_xp += gem.value
+			check(not is_instance_valid(enemy) and game.kills == 1 and game.coins == 1 and awarded_xp == 1 and game.player.health == 5, "%s defeats Dasher in one hit before contact and rewards exactly once" % attack)

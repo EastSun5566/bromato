@@ -3,11 +3,13 @@ extends Node2D
 enum State { MENU, PLAYING, PAUSED, WON, LOST, LEVEL_UP, SHOP }
 const PLAYER_SCENE := preload("res://scenes/player.tscn")
 const ENEMY_SCENE := preload("res://scenes/enemy.tscn")
+const DASHER_SCENE := preload("res://scenes/dasher.tscn")
 const BULLET_SCENE := preload("res://scenes/bullet.tscn")
 const GEM_SCENE := preload("res://scenes/experience.tscn")
 const GEM_LIMIT := 256
 const ARENA := Rect2(32, 108, 1216, 580)
 const WAVE_COUNT := 3
+const DASHER_SCHEDULE := [[], [12.0, 30.0, 48.0], [8.0, 20.0, 32.0, 44.0, 56.0]]
 const HEAL_ITEM := "heal"
 const HEAL_COST := 6
 const HEAL_AMOUNT := 2
@@ -42,6 +44,7 @@ var arc_cooldown := 0.0
 var arc_flash_left := 0.0
 var arc_flash: Line2D
 var spawn_cooldown: float = 0.0
+var next_dasher_index := 0
 var enemies: Array[Chaser] = []
 var bullets: Array[Projectile] = []
 var gems: Array[ExperienceGem] = []
@@ -137,7 +140,7 @@ func step(delta: float, movement: Vector2) -> void:
 	delta = minf(delta, remaining)
 	player.tick(delta, movement, ARENA)
 	for enemy in enemies:
-		enemy.tick(delta, player.position)
+		enemy.tick(delta, player.position, ARENA)
 	for bullet in bullets.duplicate():
 		var hit: Chaser = bullet.tick(delta, enemies, ARENA)
 		if hit != null:
@@ -147,7 +150,7 @@ func step(delta: float, movement: Vector2) -> void:
 			bullet.free()
 	_step_arc_ring(delta)
 	for enemy in enemies:
-		if player.position.distance_squared_to(enemy.position) <= pow(Survivor.RADIUS + Chaser.RADIUS, 2):
+		if enemy.touches_player(player.position, Survivor.RADIUS):
 			player.take_hit()
 			if player.health <= 0:
 				finish(false)
@@ -167,6 +170,7 @@ func step(delta: float, movement: Vector2) -> void:
 			progression.add_xp(gem.value)
 			gems.erase(gem)
 			gem.free()
+	_spawn_due_dashers()
 	if _begin_level_up():
 		return
 	shot_cooldown = maxf(0.0, shot_cooldown - delta)
@@ -212,6 +216,7 @@ func _begin_wave() -> void:
 	shot_cooldown = progression.firing_interval(shot_interval)
 	arc_cooldown = progression.firing_interval(ARC_INTERVAL) if arc_equipped else 0.0
 	spawn_cooldown = 0.5
+	next_dasher_index = 0
 	_update_hud()
 
 func _complete_wave() -> void:
@@ -482,10 +487,17 @@ func current_spawn_interval() -> float:
 	var tier := floori(elapsed / maxf(0.01, difficulty_step))
 	return maxf(minimum_spawn_interval, initial_spawn_interval - tier * spawn_interval_decrease)
 
-func spawn_enemy() -> Chaser:
+func _spawn_due_dashers() -> void:
+	var schedule: Array = DASHER_SCHEDULE[wave - 1]
+	while next_dasher_index < schedule.size() and wave_elapsed + 0.0000001 >= schedule[next_dasher_index]:
+		# A full arena consumes this slot instead of delaying it.
+		next_dasher_index += 1
+		spawn_enemy(DASHER_SCENE)
+
+func spawn_enemy(scene: PackedScene = ENEMY_SCENE) -> Chaser:
 	if enemies.size() >= enemy_limit:
 		return null
-	var enemy: Chaser = ENEMY_SCENE.instantiate()
+	var enemy: Chaser = scene.instantiate()
 	match rng.randi_range(0, 3):
 		0: enemy.position = Vector2(rng.randf_range(ARENA.position.x, ARENA.end.x), ARENA.position.y)
 		1: enemy.position = Vector2(ARENA.end.x, rng.randf_range(ARENA.position.y, ARENA.end.y))
