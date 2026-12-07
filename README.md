@@ -125,6 +125,12 @@ mkdir -p builds/web
 godot --headless --path . --export-release Web builds/web/index.html
 ```
 
+### 部署到 GitHub Pages
+
+在 repo 的 **Settings → Pages → Build and deployment → Source** 選擇 **GitHub Actions**。私人 repo 須使用支援私人 GitHub Pages 來源的方案。
+
+設定完成後，到 **Actions → Deploy Web game to GitHub Pages → Run workflow** 選擇 `main` 執行首次部署。之後每次 push 到 `main`，workflow 會用 Godot 4.6.3 執行測試、匯出 Web 版並部署。遊戲網址會顯示在成功的部署記錄。
+
 有圖形顯示環境時，可選擇執行以下腳本，擷取各階段畫面，並用方向鍵與 Enter 測試選升級、購物和開始下一波。
 
 ```sh
