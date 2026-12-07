@@ -35,7 +35,7 @@ func _run() -> void:
 	game.primary_button.pressed.emit()
 	check(game.state == game.State.PLAYING and not game.overlay.visible, "Start button begins run")
 	check(game.player.health == 5 and game.enemies.is_empty(), "Fresh run has five health and no enemies")
-	check(is_equal_approx(game.shot_interval, 0.5) and is_equal_approx(game.round_duration, 180.0), "Production timing defaults")
+	check(is_equal_approx(game.shot_interval, 0.5) and is_equal_approx(game.wave_duration, 60.0) and game.WAVE_COUNT == 3, "Production timing defaults")
 	fresh()
 	var start: Vector2 = game.player.position
 	game.step(0.1, Vector2.ONE)
@@ -105,12 +105,16 @@ func _run() -> void:
 	game.secondary_button.pressed.emit()
 	check(not paused and game.enemies.is_empty() and game.bullets.is_empty() and game.elapsed == 0.0, "Restart from pause clears state and unpauses")
 	fresh()
+	game.wave = 3
+	game.wave_elapsed = 59.99
 	game.elapsed = 179.99
 	game.step(0.02, Vector2.ZERO)
 	check(game.state == game.State.WON and game.elapsed == 180.0 and game.hud_time.text == "00:00", "Three-minute limit ends in victory with zero countdown")
 	game.primary_button.pressed.emit()
 	check(game.state == game.State.PLAYING and game.elapsed == 0.0, "Victory can restart")
 	fresh()
+	game.wave = 3
+	game.wave_elapsed = 59.99
 	game.elapsed = 179.99
 	game.player.health = 1
 	target(game.player.position)
@@ -139,7 +143,7 @@ func _run() -> void:
 	game.shot_cooldown = 10000.0
 	game.step(0.5, Vector2.ZERO)
 	check(not is_instance_valid(first) and is_instance_valid(second), "Fast bullet hits first crossed enemy and cannot pierce")
-	check(game.kills == 1 and game.bullets.is_empty() and game.enemies.size() == 1, "Hit increments score exactly once and cleans bullet")
+	check(game.kills == 1 and game.coins == 1 and game.bullets.is_empty() and game.enemies.size() == 1, "Hit increments score and coins exactly once and cleans bullet")
 	fresh()
 	var expiration_target: Chaser = target(game.player.position + Vector2(400, 0))
 	game._fire(expiration_target)
@@ -153,20 +157,9 @@ func _run() -> void:
 	game.bullets[0].position = game.ARENA.end + Vector2(20, 20)
 	game.step(0.01, Vector2.ZERO)
 	check(game.bullets.is_empty() and game.kills == 0, "Off-arena bullet is removed without awarding a kill")
-	fresh()
-	game.player.invulnerability_left = 200.0
-	game.spawn_cooldown = 0.5
-	var bounded := true
-	for i in range(10801):
-		while game.state == game.State.LEVEL_UP:
-			game.choose_upgrade(0)
-		var angle: float = float(i) / 60.0
-		game.step(1.0 / 60.0, Vector2(cos(angle), sin(angle)))
-		bounded = bounded and game.enemies.size() <= 100 and game.gems.size() <= 256 and game.bullets.size() <= 35
-	check(game.state == game.State.WON and game.elapsed == 180.0, "Full 10,801-step simulation reaches victory (synthetic immunity)")
-	check(game.enemies.size() <= 100 and game.bullets.size() <= 35 and game.gems.size() <= 256 and game.kills > 0, "Full simulation exercises spawning, kills and bounded entity cleanup")
-	check(bounded and game.progression.level >= 3, "Full run keeps entity counts bounded at every step and earns at least two upgrades")
+	_test_full_run()
 	_test_progression()
+	_test_shop()
 	game.free()
 	print("RESULT: %d checks, %d failures" % [checks, failures])
 	quit(1 if failures > 0 else 0)
@@ -293,7 +286,7 @@ func _test_progression() -> void:
 	game._fire(game.enemies[1])
 	game.shot_cooldown = 10.0
 	game.step(0.4, Vector2.ZERO)
-	check(game.kills == 3 and game.enemies.is_empty() and game.bullets.is_empty() and game.gems.size() == 3, "Each triple-shot projectile independently kills and drops one XP")
+	check(game.kills == 3 and game.coins == 3 and game.enemies.is_empty() and game.bullets.is_empty() and game.gems.size() == 3, "Each triple-shot projectile independently kills and drops one XP")
 	for id in ["rapid_fire", "fleet_feet", "vitality", "magnet"]:
 		grant(id)
 	game.start_run()
@@ -303,11 +296,15 @@ func _test_progression() -> void:
 	game.player.health = 1
 	target(game.player.position)
 	game.drop_experience(game.player.position, 13)
+	game.wave = 3
+	game.wave_elapsed = 59.99
 	game.elapsed = 179.99
 	game.step(0.02, Vector2.ZERO)
 	check(game.state == game.State.LOST and game.progression.level == 1 and game.progression.xp == 0, "Death takes priority over victory and level-up")
 	fresh()
 	game.drop_experience(game.player.position, 13)
+	game.wave = 3
+	game.wave_elapsed = 59.99
 	game.elapsed = 179.99
 	game.step(0.02, Vector2.ZERO)
 	check(game.state == game.State.WON and game.progression.level == 1 and game.progression.xp == 0, "Victory takes priority over XP collection and level-up")
@@ -317,3 +314,116 @@ func _test_progression() -> void:
 	game.drop_experience(game.player.position, 100)
 	game.step(0.01, Vector2.ZERO)
 	check(game.state == game.State.PLAYING and game.gems.is_empty() and game.hud_xp.text.ends_with("MAX"), "All-max HUD stays playable and collects gems without prompts")
+
+func finish_current_wave() -> void:
+	game.wave_elapsed = game.wave_duration - 0.01
+	game.step(0.02, Vector2.ZERO)
+
+func _test_full_run() -> void:
+	fresh()
+	game.player.invulnerability_left = 200.0
+	game.spawn_cooldown = 0.5
+	var bounded := true
+	var shops := 0
+	var purchases := 0
+	for i in range(10801):
+		while game.state == game.State.LEVEL_UP:
+			game.choose_upgrade(0)
+		if game.state == game.State.SHOP:
+			shops += 1
+			var before: int = game.coins
+			if game.shop_stock.size() > 1:
+				game.buy_shop_item(1)
+			if game.coins < before:
+				purchases += 1
+			game.start_next_wave()
+			game.player.invulnerability_left = 200.0
+		var angle := float(i) / 60.0
+		game.step(1.0 / 60.0, Vector2(cos(angle), sin(angle)))
+		bounded = bounded and game.enemies.size() <= 100 and game.gems.size() <= 256 and game.bullets.size() <= 35
+	check(game.state == game.State.WON and game.elapsed == 180.0 and game.wave == 3, "Full three-wave simulation reaches victory (synthetic immunity)")
+	check(shops == 2 and purchases == 2 and game.coins == game.kills - 24, "Full run shops twice using earned coins and buys a real upgrade at each shop")
+	check(bounded and game.progression.level >= 3 and game.kills > 0, "Full run keeps entity counts bounded at every step and earns at least two levels")
+
+func _test_shop() -> void:
+	fresh()
+	game.start_next_wave()
+	game.buy_shop_item(0)
+	check(game.wave == 1 and game.coins == 0 and game.state == game.State.PLAYING, "Shop actions cannot affect an active wave")
+	game.coins = 20
+	game.kills = 20
+	game.player.health = 2
+	var survivor: Chaser = target(Vector2(1000, 500))
+	game._fire(survivor)
+	game.drop_experience(Vector2(1200, 600), 10)
+	game.drop_experience(Vector2(1100, 620), 4)
+	finish_current_wave()
+	check(game.state == game.State.LEVEL_UP and paused and game.shop_stock.is_empty() and game.hud_time.text == "00:00", "Wave ends on time and processes XP before generating shop stock")
+	check(game.enemies.is_empty() and game.bullets.is_empty() and game.gems.is_empty() and game.kills == 20 and game.coins == 20, "Wave cleanup removes entities without kill or coin rewards")
+	check(game.progression.level == 2 and game.progression.xp == 9, "Wave-end recovery collects full gem values including merged XP")
+	game.choose_upgrade(0)
+	check(game.state == game.State.LEVEL_UP and paused and game.progression.level == 3 and game.shop_stock.is_empty(), "Consecutive wave-end level choices complete without exposing shop or combat")
+	game.choose_upgrade(0)
+	check(game.state == game.State.SHOP and paused and game.shop_overlay.visible and not game.upgrade_overlay.visible and game.progression.xp == 1, "After all XP choices, shop opens with correct overflow")
+	check(game.shop_stock.size() == 3 and game.shop_stock[1] != game.shop_stock[2] and game.shop_buttons[0].has_focus(), "Shop stocks two distinct upgrades and focuses first affordable item")
+	var stock: Array = game.shop_stock.duplicate()
+	var before_health: int = game.player.health
+	var before_coins: int = game.coins
+	var choice: String = game.shop_stock[1]
+	var before_stack: int = game.progression.count(choice)
+	game.buy_shop_item(1)
+	check(game.coins == before_coins - 12 and game.progression.count(choice) == before_stack + 1 and game.progression.level == 3 and game.progression.xp == 1, "Purchase charges 12 once and adds a shared stack without XP or level changes")
+	check(game.shop_buttons[1].disabled and "SOLD OUT" in game.shop_buttons[1].text and game.shop_stock == stock, "Purchased item stays in place and is marked sold out")
+	game.buy_shop_item(1)
+	game.buy_shop_item(2)
+	game.buy_shop_item(-1)
+	check(game.coins == before_coins - 12 and game.progression.count(choice) == before_stack + 1 and game.shop_buttons[2].disabled, "Sold out, unaffordable and invalid purchases do not change state")
+	before_health = game.player.health
+	game.buy_shop_item(0)
+	check(game.coins == 2 and game.player.health == mini(before_health + 2, game.player.max_health), "Repair charges six coins and restores up to two health")
+	var escape := InputEventAction.new()
+	escape.action = "pause_run"
+	escape.pressed = true
+	game._unhandled_input(escape)
+	game.step(10.0, Vector2.RIGHT)
+	check(game.state == game.State.SHOP and paused and game.elapsed == 60.0 and game.wave_elapsed == 60.0, "Escape and elapsed real time cannot leave the shop or advance combat")
+	before_health = game.player.health
+	game.player.position = Vector2(300, 300)
+	game.player.velocity = Vector2.RIGHT
+	game.player.invulnerability_left = 0.5
+	game.next_wave_button.pressed.emit()
+	check(game.state == game.State.PLAYING and not paused and game.wave == 2 and game.wave_elapsed == 0 and game.hud_time.text == "01:00", "Start Next Wave opens wave two with a fresh timer")
+	check(game.elapsed == 60.0 and game.coins == 2 and game.kills == 20 and game.player.health == before_health and game.progression.level == 3 and game.progression.xp == 1 and game.progression.count(choice) == before_stack + 1, "Next wave retains health, banked coins, levels, XP, kills and ability stacks")
+	check(game.player.position == game.ARENA.get_center() and game.player.velocity == Vector2.ZERO and game.player.invulnerability_left == 0 and game.spawn_cooldown == 0.5 and game.shot_cooldown == game.progression.firing_interval(game.shot_interval), "Next wave resets transient player state and cooldowns")
+	game.step(0.49, Vector2.ZERO)
+	check(game.enemies.is_empty(), "Next wave waits 0.5 seconds before first spawn")
+	game.step(0.011, Vector2.ZERO)
+	check(game.enemies.size() == 1 and is_equal_approx(game.spawn_cooldown, 0.82), "First spawn uses accumulated combat difficulty")
+	finish_current_wave()
+	check(game.state == game.State.SHOP and game.shop_sold.is_empty(), "Second shop generates fresh stock")
+	game.start_next_wave()
+	check(game.wave == 3 and game.coins == 2, "Shop can be skipped with money intact")
+	finish_current_wave()
+	check(game.state == game.State.WON and game.elapsed == 180.0 and not game.shop_overlay.visible and "Wave 3/3" in game.overlay_description.text, "Third wave goes straight to victory and reports wave, kills and level")
+	game.primary_button.pressed.emit()
+	check(game.wave == 1 and game.coins == 0 and game.shop_stock.is_empty() and game.shop_sold.is_empty() and not game.wave_complete, "Retry clears wave, wallet and shop bookkeeping")
+	fresh()
+	game.coins = 20
+	for id: String in RunProgression.UPGRADES:
+		game.progression.stacks[id] = RunProgression.UPGRADES[id].limit
+	game.progression.stacks["magnet"] -= 1
+	game.player.max_health = game.base_max_health + game.progression.count("vitality")
+	game.player.health = game.player.max_health
+	game.drop_experience(Vector2(1000, 500), 5)
+	finish_current_wave()
+	game.choose_upgrade(0)
+	check(game.shop_stock == [game.HEAL_ITEM] and not game.shop_buttons[1].visible and not game.shop_buttons[2].visible, "Stock is generated after the final eligible upgrade hits its cap")
+	check(game.next_wave_button.has_focus() and game.shop_buttons[0].disabled and "FULL HEALTH" in game.shop_buttons[0].text, "Full-health repair is disabled and next wave receives focus")
+	game.buy_shop_item(0)
+	check(game.coins == 20 and game.shop_sold.is_empty(), "Full-health repair never charges coins")
+	fresh()
+	game.player.health = 1
+	target(game.player.position)
+	game.drop_experience(Vector2(1000, 500), 13)
+	finish_current_wave()
+	check(game.state == game.State.LOST and game.progression.level == 1 and not game.shop_overlay.visible, "Lethal damage on an early wave boundary prevents XP settlement and shopping")

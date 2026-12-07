@@ -1,14 +1,19 @@
 extends Node2D
 
-enum State { MENU, PLAYING, PAUSED, WON, LOST, LEVEL_UP }
+enum State { MENU, PLAYING, PAUSED, WON, LOST, LEVEL_UP, SHOP }
 const PLAYER_SCENE := preload("res://scenes/player.tscn")
 const ENEMY_SCENE := preload("res://scenes/enemy.tscn")
 const BULLET_SCENE := preload("res://scenes/bullet.tscn")
 const GEM_SCENE := preload("res://scenes/experience.tscn")
 const GEM_LIMIT := 256
 const ARENA := Rect2(32, 108, 1216, 580)
+const WAVE_COUNT := 3
+const HEAL_ITEM := "heal"
+const HEAL_COST := 6
+const HEAL_AMOUNT := 2
+const UPGRADE_COST := 12
 
-@export var round_duration: float = 180.0
+@export var wave_duration: float = 60.0
 @export var shot_interval: float = 0.5
 @export var initial_spawn_interval: float = 1.1
 @export var spawn_interval_decrease: float = 0.14
@@ -18,7 +23,13 @@ const ARENA := Rect2(32, 108, 1216, 580)
 
 var state: State = State.MENU
 var elapsed: float = 0.0
+var wave: int = 1
+var wave_elapsed: float = 0.0
+var wave_complete: bool = false
 var kills: int = 0
+var coins: int = 0
+var shop_stock: Array[String] = []
+var shop_sold: Array[String] = []
 var shot_cooldown: float = 0.0
 var spawn_cooldown: float = 0.0
 var enemies: Array[Chaser] = []
@@ -30,6 +41,12 @@ var base_max_health: int
 var upgrade_overlay: Control
 var upgrade_title: Label
 var upgrade_buttons: Array[Button] = []
+var shop_overlay: Control
+var shop_title: Label
+var shop_summary: Label
+var shop_buttons: Array[Button] = []
+var next_wave_button: Button
+var hud_wave: Label
 var hud_xp: Label
 var xp_fill: ColorRect
 var player: Survivor
@@ -58,7 +75,7 @@ func _ready() -> void:
 	base_player_speed = player.speed
 	base_max_health = player.max_health
 	_build_ui()
-	_show_overlay("FIRST CONTACT", "Collect XP. Choose your upgrades.\nSurvive three minutes. Make this run your own.", "BEGIN RUN")
+	_show_overlay("THREE WAVES", "Collect XP to upgrade as you fight.\nSpend coins in the shop between waves.", "BEGIN RUN")
 	_update_hud()
 
 func _register_input() -> void:
@@ -80,6 +97,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event.is_action_pressed("pause_run") and not event.is_echo():
 		if state == State.PLAYING or state == State.PAUSED:
 			toggle_pause()
+		if state == State.PLAYING or state == State.PAUSED or state == State.SHOP or state == State.LEVEL_UP:
 			get_viewport().set_input_as_handled()
 
 func _notification(what: int) -> void:
@@ -94,6 +112,8 @@ func _physics_process(delta: float) -> void:
 func step(delta: float, movement: Vector2) -> void:
 	if state != State.PLAYING:
 		return
+	var remaining := maxf(0.0, wave_duration - wave_elapsed)
+	delta = minf(delta, remaining)
 	player.tick(delta, movement, ARENA)
 	for enemy in enemies:
 		enemy.tick(delta, player.position)
@@ -103,6 +123,7 @@ func step(delta: float, movement: Vector2) -> void:
 			drop_experience(hit.position)
 			_remove_enemy(hit)
 			kills += 1
+			coins += 1
 		if bullet.spent:
 			bullets.erase(bullet)
 			bullet.free()
@@ -112,9 +133,15 @@ func step(delta: float, movement: Vector2) -> void:
 			if player.health <= 0:
 				finish(false)
 				return
-	elapsed = minf(elapsed + delta, round_duration)
-	if elapsed >= round_duration:
-		finish(true)
+	wave_elapsed += delta
+	elapsed = (wave - 1) * wave_duration + wave_elapsed
+	if wave_duration - wave_elapsed <= 0.0000001:
+		wave_elapsed = wave_duration
+		elapsed = wave * wave_duration
+		if wave == WAVE_COUNT:
+			finish(true)
+		else:
+			_complete_wave()
 		return
 	for gem: ExperienceGem in gems.duplicate():
 		if gem.tick(delta, player.position, progression.pickup_radius()):
@@ -137,20 +164,44 @@ func step(delta: float, movement: Vector2) -> void:
 	_update_hud()
 
 func start_run() -> void:
-	get_tree().paused = false
 	_clear_entities()
 	progression = RunProgression.new()
 	player.speed = base_player_speed
 	player.max_health = base_max_health
-	upgrade_overlay.hide()
-	state = State.PLAYING
+	wave = 1
 	elapsed = 0.0
 	kills = 0
+	coins = 0
+	player.reset(ARENA.get_center())
+	_begin_wave()
+
+func _begin_wave() -> void:
+	wave_elapsed = 0.0
+	wave_complete = false
+	shop_stock.clear()
+	shop_sold.clear()
+	shop_overlay.hide()
+	upgrade_overlay.hide()
+	overlay.hide()
+	state = State.PLAYING
+	get_tree().paused = false
+	player.position = ARENA.get_center()
+	player.velocity = Vector2.ZERO
+	player.invulnerability_left = 0.0
+	player.queue_redraw()
 	shot_cooldown = progression.firing_interval(shot_interval)
 	spawn_cooldown = 0.5
-	player.reset(ARENA.get_center())
-	overlay.hide()
 	_update_hud()
+
+func _complete_wave() -> void:
+	wave_complete = true
+	var recovered_xp := 0
+	for gem in gems:
+		recovered_xp += gem.value
+	_clear_entities()
+	progression.add_xp(recovered_xp)
+	if not _begin_level_up():
+		_open_shop()
 
 func _clear_entities() -> void:
 	for bullet in bullets:
@@ -218,18 +269,11 @@ func _begin_level_up() -> bool:
 		if button.visible:
 			var id := progression.offers[i]
 			button.text = "%s\n\n%s\n\nSTACK %d / %d" % [RunProgression.UPGRADES[id].name, _upgrade_description(id), progression.count(id) + 1, RunProgression.UPGRADES[id].limit]
-	var visible_count := progression.offers.size()
-	for i in range(visible_count):
-		var button := upgrade_buttons[i]
-		var previous := upgrade_buttons[(i + visible_count - 1) % visible_count].get_path()
-		var next := upgrade_buttons[(i + 1) % visible_count].get_path()
-		button.focus_neighbor_left = previous
-		button.focus_neighbor_top = previous
-		button.focus_previous = previous
-		button.focus_neighbor_right = next
-		button.focus_neighbor_bottom = next
-		button.focus_next = next
 	upgrade_overlay.show()
+	var visible_buttons: Array[Button] = []
+	for i in range(progression.offers.size()):
+		visible_buttons.append(upgrade_buttons[i])
+	_link_focus(visible_buttons)
 	upgrade_buttons[0].grab_focus()
 	_update_hud()
 	return true
@@ -240,18 +284,114 @@ func choose_upgrade(index: int) -> void:
 	var id := progression.offers[index]
 	if not progression.choose(id):
 		return
+	_apply_upgrade(id)
+	if _begin_level_up():
+		return
+	upgrade_overlay.hide()
+	if wave_complete:
+		_open_shop()
+	else:
+		get_tree().paused = false
+		state = State.PLAYING
+		_update_hud()
+
+func _apply_upgrade(id: String) -> void:
 	player.speed = progression.movement_speed(base_player_speed)
 	player.max_health = base_max_health + progression.count("vitality")
 	if id == "vitality":
 		player.health = mini(player.max_health, player.health + 1)
 		player.health_changed.emit(player.health)
 	shot_cooldown = minf(shot_cooldown, progression.firing_interval(shot_interval))
-	if _begin_level_up():
+
+func _open_shop() -> void:
+	state = State.SHOP
+	get_tree().paused = true
+	shop_stock.assign([HEAL_ITEM])
+	shop_sold.clear()
+	var candidates := progression.eligible()
+	while shop_stock.size() < 3 and not candidates.is_empty():
+		var index := rng.randi_range(0, candidates.size() - 1)
+		shop_stock.append(candidates[index])
+		candidates.remove_at(index)
+	shop_title.text = "WAVE %d COMPLETE" % wave
+	next_wave_button.text = "START NEXT WAVE"
+	shop_overlay.show()
+	_refresh_shop()
+
+func buy_shop_item(slot: int) -> void:
+	if state != State.SHOP or slot < 0 or slot >= shop_stock.size():
 		return
-	upgrade_overlay.hide()
-	get_tree().paused = false
-	state = State.PLAYING
+	var id := shop_stock[slot]
+	if not _shop_item_status(id).is_empty():
+		return
+	if id == HEAL_ITEM:
+		player.health = mini(player.max_health, player.health + HEAL_AMOUNT)
+	else:
+		if not progression.add_stack(id):
+			return
+	coins -= _shop_price(id)
+	shop_sold.append(id)
+	if id == HEAL_ITEM:
+		player.health_changed.emit(player.health)
+	else:
+		_apply_upgrade(id)
+	_refresh_shop()
+
+func start_next_wave() -> void:
+	if state != State.SHOP or wave >= WAVE_COUNT:
+		return
+	wave += 1
+	_begin_wave()
+
+func _shop_price(id: String) -> int:
+	return HEAL_COST if id == HEAL_ITEM else UPGRADE_COST
+
+func _shop_item_status(id: String) -> String:
+	if shop_sold.has(id):
+		return "SOLD OUT"
+	if id == HEAL_ITEM and player.health >= player.max_health:
+		return "FULL HEALTH"
+	if id != HEAL_ITEM and progression.count(id) >= RunProgression.UPGRADES[id].limit:
+		return "MAX STACKS"
+	if coins < _shop_price(id):
+		return "NOT ENOUGH COINS"
+	return ""
+
+func _refresh_shop() -> void:
+	shop_summary.text = "%d COINS     /     INTEGRITY %d / %d" % [coins, player.health, player.max_health]
+	var available: Array[Button] = []
+	for slot in range(shop_buttons.size()):
+		var button := shop_buttons[slot]
+		button.visible = slot < shop_stock.size()
+		if not button.visible:
+			continue
+		var id := shop_stock[slot]
+		var status := _shop_item_status(id)
+		var title: String = "Repair" if id == HEAL_ITEM else RunProgression.UPGRADES[id].name
+		var effect := "Restore up to %d health" % HEAL_AMOUNT if id == HEAL_ITEM else _upgrade_description(id)
+		if status == "SOLD OUT" and id != HEAL_ITEM:
+			effect = "Stack %d / %d" % [progression.count(id), RunProgression.UPGRADES[id].limit]
+		button.text = "%s\n\n%s\n\n%d COINS" % [title, effect, _shop_price(id)]
+		if not status.is_empty():
+			button.text += "  /  " + status
+		button.disabled = not status.is_empty()
+		if not button.disabled:
+			available.append(button)
+	available.append(next_wave_button)
+	_link_focus(available)
+	available[0].grab_focus()
 	_update_hud()
+
+func _link_focus(buttons: Array[Button]) -> void:
+	for i in range(buttons.size()):
+		var previous := buttons[posmod(i - 1, buttons.size())].get_path()
+		var next := buttons[(i + 1) % buttons.size()].get_path()
+		buttons[i].focus_neighbor_left = previous
+		buttons[i].focus_neighbor_top = previous
+		buttons[i].focus_previous = previous
+		buttons[i].focus_neighbor_right = next
+		buttons[i].focus_neighbor_bottom = next
+		buttons[i].focus_next = next
 
 func _upgrade_description(id: String) -> String:
 	match id:
@@ -304,18 +444,17 @@ func finish(won: bool) -> void:
 	state = State.WON if won else State.LOST
 	get_tree().paused = false
 	upgrade_overlay.hide()
+	shop_overlay.hide()
 	progression.offers.clear()
 	_update_hud()
 	var title := "SIGNAL SURVIVED" if won else "SIGNAL LOST"
-	var detail := "Survived %s  /  %d cleared  /  Level %d\nOne more run?" % [_format_time(elapsed), kills, progression.level]
+	var detail := "Wave %d/%d  /  %d cleared  /  Level %d\nSurvived %s" % [wave, WAVE_COUNT, kills, progression.level, _format_time(elapsed)]
 	_show_overlay(title, detail, "PLAY AGAIN")
 
 func _primary_pressed() -> void:
-	if state == State.LEVEL_UP:
-		return
 	if state == State.PAUSED:
 		toggle_pause()
-	else:
+	elif state == State.MENU or state == State.WON or state == State.LOST:
 		start_run()
 
 func _show_overlay(title: String, description: String, action: String) -> void:
@@ -332,11 +471,12 @@ func _format_time(seconds: float) -> String:
 
 func _update_hud() -> void:
 	hud_health.text = "INTEGRITY   %d / %d" % [player.health, player.max_health]
-	hud_time.text = _format_time(round_duration - elapsed)
-	hud_kills.text = "%03d   CLEARED" % kills
+	hud_wave.text = "WAVE %d / %d" % [wave, WAVE_COUNT]
+	hud_time.text = _format_time(wave_duration - wave_elapsed)
+	hud_kills.text = "%d COINS   /   %d CLEARED" % [coins, kills]
 	hud_xp.text = "LEVEL %02d  /  %s" % [progression.level, "MAX" if progression.is_maxed() else "%d / %d XP" % [progression.xp, progression.required_xp()]]
 	xp_fill.size.x = 430.0 * (1.0 if progression.is_maxed() else clampf(float(progression.xp) / progression.required_xp(), 0.0, 1.0))
-	progress.size.x = 1216.0 * elapsed / maxf(0.01, round_duration)
+	progress.size.x = 1216.0 * wave_elapsed / maxf(0.01, wave_duration)
 
 func _label(text: String, at: Vector2, dimensions: Vector2, font_size: int, color: Color) -> Label:
 	var label := Label.new()
@@ -381,12 +521,15 @@ func _build_ui() -> void:
 	ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	canvas.add_child(ui)
 	ui.add_child(_label("B R O M A T O", Vector2(32, 17), Vector2(280, 30), 24, Color("e4f1ff")))
-	ui.add_child(_label("GROWTH LOOP  /  PROTOTYPE 02", Vector2(33, 52), Vector2(320, 20), 12, Color("71859f")))
-	hud_health = _label("", Vector2(390, 29), Vector2(260, 35), 17, Color("77caff"))
+	hud_health = _label("", Vector2(330, 29), Vector2(240, 35), 17, Color("77caff"))
 	ui.add_child(hud_health)
-	hud_time = _label("", Vector2(722, 17), Vector2(180, 50), 36, Color("f3f6eb"))
+	hud_time = _label("", Vector2(562, 9), Vector2(156, 50), 36, Color("f3f6eb"))
+	hud_time.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	ui.add_child(hud_time)
-	hud_kills = _label("", Vector2(1010, 30), Vector2(238, 30), 17, Color("a7edc7"))
+	hud_wave = _label("", Vector2(562, 57), Vector2(156, 18), 12, Color("a7b9cf"))
+	hud_wave.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	ui.add_child(hud_wave)
+	hud_kills = _label("", Vector2(900, 30), Vector2(348, 30), 17, Color("f3d38b"))
 	hud_kills.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	ui.add_child(hud_kills)
 	var track := ColorRect.new()
@@ -421,6 +564,7 @@ func _build_ui() -> void:
 	xp_fill.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	ui.add_child(xp_fill)
 	_build_upgrade_ui(ui)
+	_build_shop_ui(ui)
 	overlay = Control.new()
 	overlay.size = Vector2(1280, 720)
 	ui.add_child(overlay)
@@ -433,14 +577,11 @@ func _build_ui() -> void:
 	panel.size = Vector2(600, 454)
 	panel.add_theme_stylebox_override("panel", _style(Color("0d1b2d"), Color("2d4660"), 20))
 	overlay.add_child(panel)
-	var tag := _label("SURVIVAL SYSTEMS  /  001", Vector2(44, 30), Vector2(512, 28), 13, Color("a7edc7"))
-	panel.add_child(tag)
 	overlay_title = _label("", Vector2(44, 76), Vector2(512, 60), 38, Color("eef6ff"))
 	panel.add_child(overlay_title)
 	overlay_description = _label("", Vector2(44, 147), Vector2(512, 65), 17, Color("a7b9cf"))
 	overlay_description.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	panel.add_child(overlay_description)
-	panel.add_child(_label("01  MOVE     02  AUTO FIRE     03  SURVIVE 3:00", Vector2(44, 234), Vector2(512, 26), 13, Color("77caff")))
 	primary_button = _button("", Vector2(128, 290), _primary_pressed)
 	panel.add_child(primary_button)
 	secondary_button = _button("RESTART RUN", Vector2(128, 352), start_run)
@@ -466,6 +607,36 @@ func _build_upgrade_ui(ui: Control) -> void:
 		upgrade_overlay.add_child(button)
 		upgrade_buttons.append(button)
 	upgrade_overlay.hide()
+
+func _build_shop_ui(ui: Control) -> void:
+	shop_overlay = Control.new()
+	shop_overlay.size = Vector2(1280, 720)
+	ui.add_child(shop_overlay)
+	var dim := ColorRect.new()
+	dim.size = shop_overlay.size
+	dim.color = Color(0.015, 0.025, 0.045, 0.91)
+	shop_overlay.add_child(dim)
+	var panel := Panel.new()
+	panel.position = Vector2(110, 112)
+	panel.size = Vector2(1060, 492)
+	panel.add_theme_stylebox_override("panel", _style(Color("0d1b2d"), Color("2d4660"), 20))
+	shop_overlay.add_child(panel)
+	shop_title = _label("", Vector2(48, 35), Vector2(964, 47), 32, Color("eef6ff"))
+	panel.add_child(shop_title)
+	shop_summary = _label("", Vector2(48, 88), Vector2(964, 28), 17, Color("f3d38b"))
+	panel.add_child(shop_summary)
+	for slot in range(3):
+		var button := _button("", Vector2(48 + slot * 328, 145), buy_shop_item.bind(slot))
+		button.size = Vector2(308, 188)
+		button.add_theme_color_override("font_disabled_color", Color("99a9bc"))
+		button.add_theme_stylebox_override("disabled", _style(Color("16283d"), Color("34506a"), 8))
+		panel.add_child(button)
+		shop_buttons.append(button)
+	next_wave_button = _button("START NEXT WAVE", Vector2(668, 384), start_next_wave)
+	panel.add_child(next_wave_button)
+	var hint := _label("ARROWS + ENTER  /  CLICK TO SELECT", Vector2(48, 394), Vector2(520, 30), 13, Color("a7b9cf"))
+	panel.add_child(hint)
+	shop_overlay.hide()
 
 func _draw() -> void:
 	draw_style_box(_style(Color("0b1424"), Color("26374d"), 14), ARENA)

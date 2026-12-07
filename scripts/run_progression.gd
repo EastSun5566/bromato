@@ -47,10 +47,15 @@ func begin_level_up(rng: RandomNumberGenerator) -> bool:
 	return true
 
 func choose(id: String) -> bool:
-	if not offers.has(id) or count(id) >= UPGRADES[id].limit:
+	if not offers.has(id) or not add_stack(id):
+		return false
+	offers.clear()
+	return true
+
+func add_stack(id: String) -> bool:
+	if not UPGRADES.has(id) or count(id) >= UPGRADES[id].limit:
 		return false
 	stacks[id] = count(id) + 1
-	offers.clear()
 	return true
 
 func firing_interval(base: float) -> float:

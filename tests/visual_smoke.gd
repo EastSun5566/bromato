@@ -55,8 +55,43 @@ func _run() -> void:
 	game.toggle_pause()
 	await capture("pause.png")
 	game.toggle_pause()
-	game.elapsed = game.round_duration
-	game.finish(true)
+	game.coins = 30
+	game.player.health = 3
+	game.wave_elapsed = game.wave_duration - 0.01
+	game.step(0.02, Vector2.ZERO)
+	while game.state == game.State.LEVEL_UP:
+		game.choose_upgrade(0)
+	await capture("shop.png")
+	if not game.shop_buttons[0].has_focus():
+		push_error("Shop did not focus available repair")
+		quit(1)
+		return
+	await tap(KEY_RIGHT)
+	if not game.shop_buttons[1].has_focus():
+		push_error("Keyboard right did not focus first shop upgrade")
+		quit(1)
+		return
+	await tap(KEY_ENTER)
+	if game.coins != 18 or not game.shop_buttons[1].disabled:
+		push_error("Enter did not buy the focused shop item")
+		quit(1)
+		return
+	await capture("shop-after-purchase.png")
+	await tap(KEY_LEFT)
+	if not game.next_wave_button.has_focus():
+		push_error("Keyboard did not navigate to Start Next Wave")
+		quit(1)
+		return
+	await tap(KEY_ENTER)
+	if game.state != game.State.PLAYING or game.wave != 2 or game.shop_overlay.visible:
+		push_error("Enter did not start the next wave")
+		quit(1)
+		return
+	print("PASS: rendered shop supports keyboard purchase and starting the next wave")
+	await capture("wave-two.png")
+	game.wave = 3
+	game.wave_elapsed = game.wave_duration - 0.01
+	game.step(0.02, Vector2.ZERO)
 	await capture("victory.png")
 	game.start_run()
 	game.player.health = 0
