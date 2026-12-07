@@ -12,6 +12,12 @@ const HEAL_ITEM := "heal"
 const HEAL_COST := 6
 const HEAL_AMOUNT := 2
 const UPGRADE_COST := 12
+const ARC_ITEM := "arc_ring"
+const ARC_COST := 8
+const ARC_INTERVAL := 1.25
+const ARC_RADIUS := 96.0
+const ARC_TARGET_LIMIT := 3
+const ARC_FLASH_DURATION := 0.2
 
 @export var wave_duration: float = 60.0
 @export var shot_interval: float = 0.5
@@ -31,6 +37,10 @@ var coins: int = 0
 var shop_stock: Array[String] = []
 var shop_sold: Array[String] = []
 var shot_cooldown: float = 0.0
+var arc_equipped := false
+var arc_cooldown := 0.0
+var arc_flash_left := 0.0
+var arc_flash: Line2D
 var spawn_cooldown: float = 0.0
 var enemies: Array[Chaser] = []
 var bullets: Array[Projectile] = []
@@ -55,6 +65,7 @@ var rng := RandomNumberGenerator.new()
 var hud_health: Label
 var hud_time: Label
 var hud_kills: Label
+var hud_weapons: Label
 var progress: ColorRect
 var overlay: Control
 var overlay_title: Label
@@ -69,6 +80,16 @@ func _ready() -> void:
 	world = Node2D.new()
 	world.name = "World"
 	add_child(world)
+	arc_flash = Line2D.new()
+	arc_flash.width = 3.0
+	arc_flash.default_color = Color("99f2dc")
+	arc_flash.antialiased = true
+	arc_flash.closed = true
+	arc_flash.z_index = 1
+	for i in range(64):
+		arc_flash.add_point(Vector2.from_angle(TAU * i / 64.0) * ARC_RADIUS)
+	world.add_child(arc_flash)
+	arc_flash.hide()
 	player = PLAYER_SCENE.instantiate()
 	world.add_child(player)
 	player.visible = false
@@ -120,13 +141,11 @@ func step(delta: float, movement: Vector2) -> void:
 	for bullet in bullets.duplicate():
 		var hit: Chaser = bullet.tick(delta, enemies, ARENA)
 		if hit != null:
-			drop_experience(hit.position)
-			_remove_enemy(hit)
-			kills += 1
-			coins += 1
+			_defeat_enemy(hit)
 		if bullet.spent:
 			bullets.erase(bullet)
 			bullet.free()
+	_step_arc_ring(delta)
 	for enemy in enemies:
 		if player.position.distance_squared_to(enemy.position) <= pow(Survivor.RADIUS + Chaser.RADIUS, 2):
 			player.take_hit()
@@ -172,6 +191,7 @@ func start_run() -> void:
 	elapsed = 0.0
 	kills = 0
 	coins = 0
+	arc_equipped = false
 	player.reset(ARENA.get_center())
 	_begin_wave()
 
@@ -190,6 +210,7 @@ func _begin_wave() -> void:
 	player.invulnerability_left = 0.0
 	player.queue_redraw()
 	shot_cooldown = progression.firing_interval(shot_interval)
+	arc_cooldown = progression.firing_interval(ARC_INTERVAL) if arc_equipped else 0.0
 	spawn_cooldown = 0.5
 	_update_hud()
 
@@ -204,6 +225,8 @@ func _complete_wave() -> void:
 		_open_shop()
 
 func _clear_entities() -> void:
+	arc_flash_left = 0.0
+	arc_flash.hide()
 	for bullet in bullets:
 		bullet.free()
 	for enemy in enemies:
@@ -214,17 +237,41 @@ func _clear_entities() -> void:
 	bullets.clear()
 	enemies.clear()
 
-func nearest_enemy() -> Chaser:
+func nearest_enemy(radius: float = INF) -> Chaser:
 	var closest: Chaser = null
+	var radius_squared := radius * radius
 	var distance := INF
 	for enemy in enemies:
 		if not enemy.alive:
 			continue
 		var candidate := player.position.distance_squared_to(enemy.position)
-		if candidate < distance:
+		if candidate <= radius_squared and candidate < distance:
 			distance = candidate
 			closest = enemy
 	return closest
+
+func _step_arc_ring(delta: float) -> void:
+	if arc_flash_left > 0.0:
+		arc_flash_left = maxf(0.0, arc_flash_left - delta)
+		if arc_flash_left == 0.0:
+			arc_flash.hide()
+	if not arc_equipped:
+		return
+	arc_cooldown = maxf(0.0, arc_cooldown - delta)
+	if arc_cooldown > 0.0:
+		return
+	var hit := false
+	for i in range(ARC_TARGET_LIMIT):
+		var target := nearest_enemy(ARC_RADIUS)
+		if target == null:
+			break
+		_defeat_enemy(target)
+		hit = true
+	if hit:
+		arc_cooldown = progression.firing_interval(ARC_INTERVAL)
+		arc_flash_left = ARC_FLASH_DURATION
+		arc_flash.position = player.position
+		arc_flash.show()
 
 func _fire(target: Chaser) -> void:
 	var aim := player.position.direction_to(target.position)
@@ -302,14 +349,16 @@ func _apply_upgrade(id: String) -> void:
 		player.health = mini(player.max_health, player.health + 1)
 		player.health_changed.emit(player.health)
 	shot_cooldown = minf(shot_cooldown, progression.firing_interval(shot_interval))
+	if arc_equipped and id == "rapid_fire":
+		arc_cooldown = minf(arc_cooldown, progression.firing_interval(ARC_INTERVAL))
 
 func _open_shop() -> void:
 	state = State.SHOP
 	get_tree().paused = true
-	shop_stock.assign([HEAL_ITEM])
+	shop_stock.assign([HEAL_ITEM, ARC_ITEM])
 	shop_sold.clear()
 	var candidates := progression.eligible()
-	while shop_stock.size() < 3 and not candidates.is_empty():
+	while shop_stock.size() < shop_buttons.size() and not candidates.is_empty():
 		var index := rng.randi_range(0, candidates.size() - 1)
 		shop_stock.append(candidates[index])
 		candidates.remove_at(index)
@@ -324,17 +373,19 @@ func buy_shop_item(slot: int) -> void:
 	var id := shop_stock[slot]
 	if not _shop_item_status(id).is_empty():
 		return
-	if id == HEAL_ITEM:
-		player.health = mini(player.max_health, player.health + HEAL_AMOUNT)
-	else:
-		if not progression.add_stack(id):
-			return
+	if id != HEAL_ITEM and id != ARC_ITEM and not progression.add_stack(id):
+		return
 	coins -= _shop_price(id)
 	shop_sold.append(id)
-	if id == HEAL_ITEM:
-		player.health_changed.emit(player.health)
-	else:
-		_apply_upgrade(id)
+	match id:
+		HEAL_ITEM:
+			player.health = mini(player.max_health, player.health + HEAL_AMOUNT)
+			player.health_changed.emit(player.health)
+		ARC_ITEM:
+			arc_equipped = true
+			arc_cooldown = progression.firing_interval(ARC_INTERVAL)
+		_:
+			_apply_upgrade(id)
 	_refresh_shop()
 
 func start_next_wave() -> void:
@@ -344,14 +395,19 @@ func start_next_wave() -> void:
 	_begin_wave()
 
 func _shop_price(id: String) -> int:
-	return HEAL_COST if id == HEAL_ITEM else UPGRADE_COST
+	match id:
+		HEAL_ITEM: return HEAL_COST
+		ARC_ITEM: return ARC_COST
+		_: return UPGRADE_COST
 
 func _shop_item_status(id: String) -> String:
+	if id == ARC_ITEM and arc_equipped:
+		return "EQUIPPED"
 	if shop_sold.has(id):
 		return "SOLD OUT"
 	if id == HEAL_ITEM and player.health >= player.max_health:
 		return "FULL HEALTH"
-	if id != HEAL_ITEM and progression.count(id) >= RunProgression.UPGRADES[id].limit:
+	if RunProgression.UPGRADES.has(id) and progression.count(id) >= RunProgression.UPGRADES[id].limit:
 		return "MAX STACKS"
 	if coins < _shop_price(id):
 		return "NOT ENOUGH COINS"
@@ -367,13 +423,23 @@ func _refresh_shop() -> void:
 			continue
 		var id := shop_stock[slot]
 		var status := _shop_item_status(id)
-		var title: String = "Repair" if id == HEAL_ITEM else RunProgression.UPGRADES[id].name
-		var effect := "Restore up to %d health" % HEAL_AMOUNT if id == HEAL_ITEM else _upgrade_description(id)
-		if status == "SOLD OUT" and id != HEAL_ITEM:
-			effect = "Stack %d / %d" % [progression.count(id), RunProgression.UPGRADES[id].limit]
+		var title: String
+		var effect: String
+		match id:
+			HEAL_ITEM:
+				title = "Repair"
+				effect = "Restore up to %d health" % HEAL_AMOUNT
+			ARC_ITEM:
+				title = "Arc Ring"
+				effect = "Hits up to %d nearby foes\n%.2fs cooldown" % [ARC_TARGET_LIMIT, progression.firing_interval(ARC_INTERVAL)]
+			_:
+				title = RunProgression.UPGRADES[id].name
+				effect = _upgrade_description(id)
+				if status == "SOLD OUT":
+					effect = "Stack %d / %d" % [progression.count(id), RunProgression.UPGRADES[id].limit]
 		button.text = "%s\n\n%s\n\n%d COINS" % [title, effect, _shop_price(id)]
 		if not status.is_empty():
-			button.text += "  /  " + status
+			button.text += "\n" + status
 		button.disabled = not status.is_empty()
 		if not button.disabled:
 			available.append(button)
@@ -397,7 +463,11 @@ func _upgrade_description(id: String) -> String:
 	match id:
 		"rapid_fire":
 			var current := progression.firing_interval(shot_interval)
-			return "Shot interval\n%.3fs  >  %.3fs" % [current, current * 0.85]
+			var effect := "Faster weapon attacks\nPulse: %.3fs > %.3fs" % [current, current * 0.85]
+			if arc_equipped:
+				var arc_interval := progression.firing_interval(ARC_INTERVAL)
+				effect += "\nArc: %.3fs > %.3fs" % [arc_interval, arc_interval * 0.85]
+			return effect
 		"split_shot":
 			return "Projectiles per shot\n%d  >  %d" % [progression.projectile_count(), progression.projectile_count() + 1]
 		"fleet_feet":
@@ -425,7 +495,10 @@ func spawn_enemy() -> Chaser:
 	enemies.append(enemy)
 	return enemy
 
-func _remove_enemy(enemy: Chaser) -> void:
+func _defeat_enemy(enemy: Chaser) -> void:
+	drop_experience(enemy.position)
+	kills += 1
+	coins += 1
 	enemy.alive = false
 	enemies.erase(enemy)
 	enemy.free()
@@ -474,6 +547,7 @@ func _update_hud() -> void:
 	hud_wave.text = "WAVE %d / %d" % [wave, WAVE_COUNT]
 	hud_time.text = _format_time(wave_duration - wave_elapsed)
 	hud_kills.text = "%d COINS   /   %d CLEARED" % [coins, kills]
+	hud_weapons.text = "Pulse Blaster  /  Arc Ring" if arc_equipped else "Pulse Blaster"
 	hud_xp.text = "LEVEL %02d  /  %s" % [progression.level, "MAX" if progression.is_maxed() else "%d / %d XP" % [progression.xp, progression.required_xp()]]
 	xp_fill.size.x = 430.0 * (1.0 if progression.is_maxed() else clampf(float(progression.xp) / progression.required_xp(), 0.0, 1.0))
 	progress.size.x = 1216.0 * wave_elapsed / maxf(0.01, wave_duration)
@@ -521,6 +595,8 @@ func _build_ui() -> void:
 	ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	canvas.add_child(ui)
 	ui.add_child(_label("B R O M A T O", Vector2(32, 17), Vector2(280, 30), 24, Color("e4f1ff")))
+	hud_weapons = _label("", Vector2(32, 51), Vector2(280, 24), 16, Color("a7b9cf"))
+	ui.add_child(hud_weapons)
 	hud_health = _label("", Vector2(330, 29), Vector2(240, 35), 17, Color("77caff"))
 	ui.add_child(hud_health)
 	hud_time = _label("", Vector2(562, 9), Vector2(156, 50), 36, Color("f3f6eb"))
@@ -625,9 +701,10 @@ func _build_shop_ui(ui: Control) -> void:
 	panel.add_child(shop_title)
 	shop_summary = _label("", Vector2(48, 88), Vector2(964, 28), 17, Color("f3d38b"))
 	panel.add_child(shop_summary)
-	for slot in range(3):
-		var button := _button("", Vector2(48 + slot * 328, 145), buy_shop_item.bind(slot))
-		button.size = Vector2(308, 188)
+	for slot in range(4):
+		var button := _button("", Vector2(48 + slot * 244, 145), buy_shop_item.bind(slot))
+		button.size = Vector2(232, 188)
+		button.add_theme_font_size_override("font_size", 16)
 		button.add_theme_color_override("font_disabled_color", Color("99a9bc"))
 		button.add_theme_stylebox_override("disabled", _style(Color("16283d"), Color("34506a"), 8))
 		panel.add_child(button)

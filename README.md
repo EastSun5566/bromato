@@ -10,6 +10,8 @@ Open `project.godot` in the standard edition of Godot 4.6.3 and press **F5**.
 - **Esc** pauses or resumes combat.
 - **Mouse / arrow keys + Enter** select upgrades and shop items.
 
+Each run starts with the **Pulse Blaster**. Buy the **Arc Ring** for 8 coins at either shop to equip a second weapon that clears up to three nearby enemies at a time.
+
 ## Build the Web version
 
 Install the matching export templates in **Editor → Manage Export Templates**, then run these commands from the repository root.

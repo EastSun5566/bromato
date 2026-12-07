@@ -157,9 +157,11 @@ func _run() -> void:
 	game.bullets[0].position = game.ARENA.end + Vector2(20, 20)
 	game.step(0.01, Vector2.ZERO)
 	check(game.bullets.is_empty() and game.kills == 0, "Off-arena bullet is removed without awarding a kill")
-	_test_full_run()
+	_test_full_run(false)
+	_test_full_run(true)
 	_test_progression()
 	_test_shop()
+	_test_arc_ring()
 	game.free()
 	print("RESULT: %d checks, %d failures" % [checks, failures])
 	quit(1 if failures > 0 else 0)
@@ -319,30 +321,32 @@ func finish_current_wave() -> void:
 	game.wave_elapsed = game.wave_duration - 0.01
 	game.step(0.02, Vector2.ZERO)
 
-func _test_full_run() -> void:
+func _test_full_run(buy_ring: bool) -> void:
 	fresh()
 	game.player.invulnerability_left = 200.0
 	game.spawn_cooldown = 0.5
 	var bounded := true
 	var shops := 0
-	var purchases := 0
+	var spent := 0
+	var ring_hits := 0
 	for i in range(10801):
 		while game.state == game.State.LEVEL_UP:
 			game.choose_upgrade(0)
 		if game.state == game.State.SHOP:
 			shops += 1
 			var before: int = game.coins
-			if game.shop_stock.size() > 1:
-				game.buy_shop_item(1)
-			if game.coins < before:
-				purchases += 1
+			game.buy_shop_item(1 if buy_ring and shops == 1 else 2)
+			spent += before - game.coins
 			game.start_next_wave()
 			game.player.invulnerability_left = 200.0
 		var angle := float(i) / 60.0
 		game.step(1.0 / 60.0, Vector2(cos(angle), sin(angle)))
+		if game.arc_flash.visible:
+			ring_hits += 1
 		bounded = bounded and game.enemies.size() <= 100 and game.gems.size() <= 256 and game.bullets.size() <= 35
 	check(game.state == game.State.WON and game.elapsed == 180.0 and game.wave == 3, "Full three-wave simulation reaches victory (synthetic immunity)")
-	check(shops == 2 and purchases == 2 and game.coins == game.kills - 24, "Full run shops twice using earned coins and buys a real upgrade at each shop")
+	check(shops == 2 and game.arc_equipped == buy_ring and spent == (20 if buy_ring else 24) and game.coins == game.kills - spent, "Full run buys gear with earned coins at both shops, Arc Ring route: %s" % buy_ring)
+	check((ring_hits > 0) == buy_ring, "Arc Ring attacks only on the dual-weapon route")
 	check(bounded and game.progression.level >= 3 and game.kills > 0, "Full run keeps entity counts bounded at every step and earns at least two levels")
 
 func _test_shop() -> void:
@@ -365,19 +369,19 @@ func _test_shop() -> void:
 	check(game.state == game.State.LEVEL_UP and paused and game.progression.level == 3 and game.shop_stock.is_empty(), "Consecutive wave-end level choices complete without exposing shop or combat")
 	game.choose_upgrade(0)
 	check(game.state == game.State.SHOP and paused and game.shop_overlay.visible and not game.upgrade_overlay.visible and game.progression.xp == 1, "After all XP choices, shop opens with correct overflow")
-	check(game.shop_stock.size() == 3 and game.shop_stock[1] != game.shop_stock[2] and game.shop_buttons[0].has_focus(), "Shop stocks two distinct upgrades and focuses first affordable item")
+	check(game.shop_stock.size() == 4 and game.shop_stock[1] == game.ARC_ITEM and game.shop_stock[2] != game.shop_stock[3] and game.shop_buttons[0].has_focus(), "Shop stocks two distinct upgrades and focuses first affordable item")
 	var stock: Array = game.shop_stock.duplicate()
 	var before_health: int = game.player.health
 	var before_coins: int = game.coins
-	var choice: String = game.shop_stock[1]
+	var choice: String = game.shop_stock[2]
 	var before_stack: int = game.progression.count(choice)
-	game.buy_shop_item(1)
-	check(game.coins == before_coins - 12 and game.progression.count(choice) == before_stack + 1 and game.progression.level == 3 and game.progression.xp == 1, "Purchase charges 12 once and adds a shared stack without XP or level changes")
-	check(game.shop_buttons[1].disabled and "SOLD OUT" in game.shop_buttons[1].text and game.shop_stock == stock, "Purchased item stays in place and is marked sold out")
-	game.buy_shop_item(1)
 	game.buy_shop_item(2)
+	check(game.coins == before_coins - 12 and game.progression.count(choice) == before_stack + 1 and game.progression.level == 3 and game.progression.xp == 1, "Purchase charges 12 once and adds a shared stack without XP or level changes")
+	check(game.shop_buttons[2].disabled and "SOLD OUT" in game.shop_buttons[2].text and game.shop_stock == stock, "Purchased item stays in place and is marked sold out")
+	game.buy_shop_item(2)
+	game.buy_shop_item(3)
 	game.buy_shop_item(-1)
-	check(game.coins == before_coins - 12 and game.progression.count(choice) == before_stack + 1 and game.shop_buttons[2].disabled, "Sold out, unaffordable and invalid purchases do not change state")
+	check(game.coins == before_coins - 12 and game.progression.count(choice) == before_stack + 1 and game.shop_buttons[3].disabled, "Sold out, unaffordable and invalid purchases do not change state")
 	before_health = game.player.health
 	game.buy_shop_item(0)
 	check(game.coins == 2 and game.player.health == mini(before_health + 2, game.player.max_health), "Repair charges six coins and restores up to two health")
@@ -408,7 +412,7 @@ func _test_shop() -> void:
 	game.primary_button.pressed.emit()
 	check(game.wave == 1 and game.coins == 0 and game.shop_stock.is_empty() and game.shop_sold.is_empty() and not game.wave_complete, "Retry clears wave, wallet and shop bookkeeping")
 	fresh()
-	game.coins = 20
+	game.coins = 7
 	for id: String in RunProgression.UPGRADES:
 		game.progression.stacks[id] = RunProgression.UPGRADES[id].limit
 	game.progression.stacks["magnet"] -= 1
@@ -417,13 +421,90 @@ func _test_shop() -> void:
 	game.drop_experience(Vector2(1000, 500), 5)
 	finish_current_wave()
 	game.choose_upgrade(0)
-	check(game.shop_stock == [game.HEAL_ITEM] and not game.shop_buttons[1].visible and not game.shop_buttons[2].visible, "Stock is generated after the final eligible upgrade hits its cap")
+	check(game.shop_stock == [game.HEAL_ITEM, game.ARC_ITEM] and not game.shop_buttons[2].visible and not game.shop_buttons[3].visible, "Stock is generated after the final eligible upgrade hits its cap")
 	check(game.next_wave_button.has_focus() and game.shop_buttons[0].disabled and "FULL HEALTH" in game.shop_buttons[0].text, "Full-health repair is disabled and next wave receives focus")
 	game.buy_shop_item(0)
-	check(game.coins == 20 and game.shop_sold.is_empty(), "Full-health repair never charges coins")
+	check(game.coins == 7 and game.shop_sold.is_empty(), "Full-health repair never charges coins")
 	fresh()
 	game.player.health = 1
 	target(game.player.position)
 	game.drop_experience(Vector2(1000, 500), 13)
 	finish_current_wave()
 	check(game.state == game.State.LOST and game.progression.level == 1 and not game.shop_overlay.visible, "Lethal damage on an early wave boundary prevents XP settlement and shopping")
+
+func _test_arc_ring() -> void:
+	fresh()
+	game.coins = 7
+	grant("rapid_fire")
+	finish_current_wave()
+	game.buy_shop_item(1)
+	check(game.coins == 7 and not game.arc_equipped and game.shop_buttons[1].disabled, "Arc Ring cannot be bought with seven coins")
+	game.coins = 8
+	game.buy_shop_item(1)
+	check(game.coins == 0 and game.arc_equipped and game.shop_buttons[1].disabled and "EQUIPPED" in game.shop_buttons[1].text and "Arc Ring" in game.hud_weapons.text, "Eight coins equips Arc Ring and updates the shop and HUD")
+	check(is_equal_approx(game.arc_cooldown, 1.25 * 0.85), "Arc Ring uses Rapid Fire stacks already owned at purchase")
+	game.coins = 10
+	game.buy_shop_item(1)
+	check(game.coins == 10, "Duplicate purchase in the same shop takes no coins")
+	game.start_next_wave()
+	check(game.arc_equipped and is_equal_approx(game.arc_cooldown, 1.25 * 0.85) and is_equal_approx(game.shot_cooldown, 0.5 * 0.85), "Both weapons carry into the next wave with full independent cooldowns")
+	finish_current_wave()
+	game.buy_shop_item(1)
+	check(game.coins == 10 and game.arc_equipped and "EQUIPPED" in game.shop_buttons[1].text, "Second shop cannot sell another ring")
+	game.start_run()
+	check(not game.arc_equipped and game.arc_cooldown == 0.0 and not game.arc_flash.visible and game.hud_weapons.text == "Pulse Blaster", "Replay restores the starting weapon and clears the ring")
+
+	fresh()
+	game.arc_equipped = true
+	game.arc_cooldown = 0.2
+	game.shot_cooldown = 2.0
+	var center: Vector2 = game.player.position
+	var out_of_range := target(center + Vector2(97, 0))
+	game.step(0.3, Vector2.ZERO)
+	check(game.arc_cooldown == 0.0 and not game.arc_flash.visible and game.kills == 0, "No target within 96 pixels keeps Arc Ring ready without flashing")
+	var boundary := target(center + Vector2(96, 0))
+	var tie_first := target(center + Vector2(0, 60))
+	var tie_second := target(center + Vector2(0, -60))
+	var nearest := target(center + Vector2(50, 0))
+	var tie_last := target(center + Vector2(-60, 0))
+	game.step(0.01, Vector2.ZERO)
+	check(not is_instance_valid(nearest) and not is_instance_valid(tie_first) and not is_instance_valid(tie_second) and is_instance_valid(tie_last), "Arc hits the nearest three and breaks distance ties by spawn order")
+	check(is_instance_valid(out_of_range) and is_instance_valid(boundary) and game.kills == 3 and game.coins == 3 and game.gems.size() == 3, "Arc awards exactly one kill, coin and gem per hit")
+	check(game.arc_flash.visible and game.arc_flash.position == center and game.arc_flash_left == 0.2 and is_equal_approx(game.arc_cooldown, 1.25) and game.shot_cooldown > 1.5, "Arc renders a pulse at the hit position without resetting Pulse Blaster")
+	game.toggle_pause()
+	game.step(0.5, Vector2.RIGHT)
+	check(game.arc_flash.visible and game.arc_flash_left == 0.2 and is_equal_approx(game.arc_cooldown, 1.25), "Pause freezes Arc flash and cooldown")
+	game.toggle_pause()
+	game.step(0.21, Vector2.ZERO)
+	check(not game.arc_flash.visible and is_instance_valid(boundary), "Flash expires while the weapon is still cooling down")
+	game.step(1.05, Vector2.ZERO)
+	check(not is_instance_valid(boundary) and is_instance_valid(out_of_range) and game.kills == 5, "Arc includes exactly 96 pixels and excludes 97 pixels")
+	finish_current_wave()
+	check(not game.arc_flash.visible and game.arc_flash_left == 0.0, "Wave transition removes Arc flash")
+
+	fresh()
+	game.arc_equipped = true
+	game.arc_cooldown = 1.25
+	game.shot_cooldown = 0.5
+	grant("rapid_fire")
+	check(is_equal_approx(game.shot_cooldown, 0.425) and is_equal_approx(game.arc_cooldown, 1.0625), "Rapid Fire clamps both remaining cooldowns")
+	grant("split_shot")
+	check(game.progression.projectile_count() == 2 and is_equal_approx(game.arc_cooldown, 1.0625) and game.ARC_TARGET_LIMIT == 3, "Split Shot leaves Arc Ring targeting and cooldown intact")
+	game.arc_cooldown = 0.0
+	game.shot_cooldown = 0.0
+	var distant := target(game.player.position + Vector2(200, 0))
+	game.step(0.01, Vector2.ZERO)
+	check(is_instance_valid(distant) and game.bullets.size() == 2 and game.arc_cooldown == 0.0, "Pulse fires its split volley independently while Arc waits")
+
+	fresh()
+	game.arc_equipped = true
+	game.player.health = 1
+	var shared_target := target(game.player.position + Vector2(25, 0))
+	var contact := target(game.player.position + Vector2(-25, 0))
+	game._fire(shared_target)
+	game.step(0.02, Vector2.ZERO)
+	check(not is_instance_valid(shared_target) and not is_instance_valid(contact) and game.kills == 2 and game.coins == 2, "Bullet resolves first and Arc cannot reward the same enemy twice")
+	check(game.player.health == 1 and game.state == game.State.PLAYING, "Arc can save the player before lethal contact")
+	target(game.player.position)
+	game.step(0.01, Vector2.ZERO)
+	check(game.state == game.State.LOST, "An exhausted Arc does not prevent contact damage")

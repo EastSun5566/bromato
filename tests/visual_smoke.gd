@@ -68,11 +68,11 @@ func _run() -> void:
 		return
 	await tap(KEY_RIGHT)
 	if not game.shop_buttons[1].has_focus():
-		push_error("Keyboard right did not focus first shop upgrade")
+		push_error("Keyboard right did not focus Arc Ring")
 		quit(1)
 		return
 	await tap(KEY_ENTER)
-	if game.coins != 18 or not game.shop_buttons[1].disabled:
+	if game.coins != 22 or not game.arc_equipped or not game.shop_buttons[1].disabled:
 		push_error("Enter did not buy the focused shop item")
 		quit(1)
 		return
