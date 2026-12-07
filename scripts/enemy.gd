@@ -10,8 +10,15 @@ func tick(delta: float, target: Vector2, _arena: Rect2) -> void:
 	position += velocity * delta
 
 func touches_player(at: Vector2, player_radius: float) -> bool:
-	var reach := RADIUS + player_radius
+	var reach := hit_radius() + player_radius
 	return position.distance_squared_to(at) <= reach * reach
+
+func hit_radius() -> float:
+	return RADIUS
+
+# Return true when this hit defeats the enemy.
+func take_weapon_hit() -> bool:
+	return true
 
 func _draw() -> void:
 	draw_circle(Vector2.ZERO, RADIUS + 4.0, Color(1.0, 0.15, 0.25, 0.10))

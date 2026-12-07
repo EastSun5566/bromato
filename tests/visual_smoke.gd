@@ -90,6 +90,16 @@ func _run() -> void:
 	print("PASS: rendered shop supports keyboard purchase and starting the next wave")
 	await capture("wave-two.png")
 	game.wave = 3
+	game.wave_elapsed = 30.0
+	game._spawn_due_anchor()
+	game.anchor.position = game.player.position + Vector2(180, 0)
+	game.anchor.speed = 0.0
+	game.anchor.pulse_cooldown = 0.0
+	game.step(0.01, Vector2.ZERO)
+	await capture("anchor-warning.png")
+	game.anchor.hp = 1
+	game._fire(game.anchor)
+	game.bullets.back().position = game.anchor.position
 	game.wave_elapsed = game.wave_duration - 0.01
 	game.step(0.02, Vector2.ZERO)
 	await capture("victory.png")

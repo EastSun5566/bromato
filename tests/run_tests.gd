@@ -108,8 +108,11 @@ func _run() -> void:
 	game.wave = 3
 	game.wave_elapsed = 59.99
 	game.elapsed = 179.99
+	var final_boss := _spawn_test_anchor(game.player.position + Vector2(70, 0))
+	final_boss.hp = 1
+	game.arc_equipped = true
 	game.step(0.02, Vector2.ZERO)
-	check(game.state == game.State.WON and game.elapsed == 180.0 and game.hud_time.text == "00:00", "Three-minute limit ends in victory with zero countdown")
+	check(game.state == game.State.WON and game.elapsed == 180.0 and game.hud_time.text == "00:00", "A boss kill in the final step wins at zero countdown")
 	game.primary_button.pressed.emit()
 	check(game.state == game.State.PLAYING and game.elapsed == 0.0, "Victory can restart")
 	fresh()
@@ -164,6 +167,9 @@ func _run() -> void:
 	_test_arc_ring()
 	_test_dasher_schedule()
 	_test_dasher_combat()
+	_test_anchor_arrival()
+	_test_anchor_combat()
+	_test_anchor_pulse()
 	game.free()
 	print("RESULT: %d checks, %d failures" % [checks, failures])
 	quit(1 if failures > 0 else 0)
@@ -311,7 +317,7 @@ func _test_progression() -> void:
 	game.wave_elapsed = 59.99
 	game.elapsed = 179.99
 	game.step(0.02, Vector2.ZERO)
-	check(game.state == game.State.WON and game.progression.level == 1 and game.progression.xp == 0, "Victory takes priority over XP collection and level-up")
+	check(game.state == game.State.LOST and game.overlay_title.text == "TIME UP" and game.progression.level == 1 and game.progression.xp == 0, "Timeout takes priority over XP collection and level-up")
 	fresh()
 	for id: String in RunProgression.UPGRADES:
 		game.progression.stacks[id] = RunProgression.UPGRADES[id].limit
@@ -342,14 +348,21 @@ func _test_full_run(buy_ring: bool) -> void:
 			game.start_next_wave()
 			game.player.invulnerability_left = 200.0
 		var angle := float(i) / 60.0
-		game.step(1.0 / 60.0, Vector2(cos(angle), sin(angle)))
+		var movement := Vector2(cos(angle), sin(angle))
+		if game.anchor != null:
+			var offset: Vector2 = game.anchor.position - game.player.position
+			var heading := offset.normalized()
+			var desired_range := 78.0 if buy_ring else 170.0
+			var approach := clampf((offset.length() - desired_range) / 45.0, -1.0, 1.0)
+			movement = (heading * approach + heading.orthogonal() * 0.45).limit_length()
+		game.step(1.0 / 60.0, movement)
 		if game.arc_flash.visible:
 			ring_hits += 1
 		bounded = bounded and game.enemies.size() <= 100 and game.gems.size() <= 256 and game.bullets.size() <= 35
-	check(game.state == game.State.WON and game.elapsed == 180.0 and game.wave == 3, "Full three-wave simulation reaches victory (synthetic immunity)")
+	check(game.state == game.State.WON and game.elapsed >= 150.0 and game.elapsed <= 180.0 and game.wave == 3 and game.anchor_spawned and game.anchor == null, "Three-wave simulation defeats The Anchor (synthetic immunity)")
 	check(shops == 2 and game.arc_equipped == buy_ring and spent == (20 if buy_ring else 24) and game.coins == game.kills - spent, "Full run buys gear with earned coins at both shops, Arc Ring route: %s" % buy_ring)
 	check((ring_hits > 0) == buy_ring, "Arc Ring attacks only on the dual-weapon route")
-	check(game.next_dasher_index == 5, "Full run consumes every scheduled wave-three Dasher slot")
+	check(game.next_dasher_index == 2, "Full run consumes both Dasher slots before the boss")
 	check(bounded and game.progression.level >= 3 and game.kills > 0, "Full run keeps entity counts bounded at every step and earns at least two levels")
 
 func _test_shop() -> void:
@@ -411,7 +424,7 @@ func _test_shop() -> void:
 	game.start_next_wave()
 	check(game.wave == 3 and game.coins == 2, "Shop can be skipped with money intact")
 	finish_current_wave()
-	check(game.state == game.State.WON and game.elapsed == 180.0 and not game.shop_overlay.visible and "Wave 3/3" in game.overlay_description.text, "Third wave goes straight to victory and reports wave, kills and level")
+	check(game.state == game.State.LOST and game.elapsed == 180.0 and not game.shop_overlay.visible and "Wave 3/3" in game.overlay_description.text, "Third wave timeout goes directly to a result without opening another shop")
 	game.primary_button.pressed.emit()
 	check(game.wave == 1 and game.coins == 0 and game.shop_stock.is_empty() and game.shop_sold.is_empty() and not game.wave_complete, "Retry clears wave, wallet and shop bookkeeping")
 	fresh()
@@ -542,7 +555,7 @@ func _test_dasher_schedule() -> void:
 	check(game.next_dasher_index == 0, "Wave transition resets the spawn schedule")
 	game.spawn_cooldown = 10000.0
 	game.shot_cooldown = 10000.0
-	for time in [8.0, 20.0, 32.0, 44.0, 56.0]:
+	for time in [8.0, 20.0]:
 		var before: int = _dashers_alive()
 		game.wave_elapsed = time - 0.02
 		game.step(0.01, Vector2.ZERO)
@@ -632,3 +645,139 @@ func _test_dasher_combat() -> void:
 			for gem in game.gems:
 				awarded_xp += gem.value
 			check(not is_instance_valid(enemy) and game.kills == 1 and game.coins == 1 and awarded_xp == 1 and game.player.health == 5, "%s defeats Dasher in one hit before contact and rewards exactly once" % attack)
+
+func _spawn_test_anchor(at: Vector2) -> Anchor:
+	game.wave = 3
+	game.wave_elapsed = maxf(game.wave_elapsed, 30.0)
+	game._spawn_due_anchor()
+	var boss: Anchor = game.anchor
+	boss.position = at
+	boss.speed = 0.0
+	return boss
+
+func _test_anchor_arrival() -> void:
+	fresh()
+	game.wave = 2
+	game.wave_elapsed = 29.99
+	game.step(0.01, Vector2.ZERO)
+	check(not game.anchor_spawned, "Anchor does not appear in wave two")
+	fresh()
+	game.wave = 3
+	game.wave_elapsed = 29.98
+	game.player.position = Vector2(300, 220)
+	game.shot_cooldown = 10000.0
+	game.next_dasher_index = 2
+	var earliest_dasher := _place_dasher(Vector2(1200, 500))
+	earliest_dasher.speed = 0.0
+	var earliest_chaser := target(Vector2(1200, 500))
+	for i in range(98):
+		target(Vector2(1200, 500))
+	game.step(0.01, Vector2.ZERO)
+	check(not game.anchor_spawned and game.enemies.size() == 100 and not game.hud_anchor.visible, "No early Anchor or HUD")
+	game.step(0.01, Vector2.ZERO)
+	var boss: Anchor = game.anchor
+	check(boss != null and boss.hp == 18 and boss.speed == 80.0 and boss.hit_radius() == 28.0 and boss.position == Vector2(1220, 398), "At 30 seconds Anchor spawns 28px inside the farthest edge midpoint")
+	check(game.enemies.size() == 100 and is_instance_valid(earliest_dasher) and not is_instance_valid(earliest_chaser) and game.kills == 0 and game.coins == 0 and game.gems.is_empty(), "Full arena makes room by removing the oldest ordinary enemy without rewards")
+	check(game.hud_anchor.visible and game.hud_anchor.text == "THE ANCHOR  18 / 18" and is_equal_approx(game.spawn_cooldown, 1.4), "Boss HUD appears and ordinary spawn timer resets")
+	game._defeat_enemy(game.enemies[1])
+	game.step(1.39, Vector2.ZERO)
+	check(game.anchor == boss and game.enemies.size() == 99, "Boss spawns once and adds wait 1.4 seconds")
+	game.step(0.011, Vector2.ZERO)
+	check(game.enemies.size() == 100 and not game.enemies.back() is Dasher and is_equal_approx(game.current_spawn_interval(), 1.4), "Boss phase restores one ordinary spawn at the slower interval")
+	game.wave_elapsed = 55.99
+	game.step(0.02, Vector2.ZERO)
+	check(_dashers_alive() == 1 and game.next_dasher_index == 2, "Late Dasher spawns are disabled and existing Dashers remain")
+	fresh()
+	game.enemy_limit = 2
+	var oldest := _place_dasher(Vector2(100, 500))
+	var newer := _place_dasher(Vector2(100, 520))
+	game.wave = 3
+	game.wave_elapsed = 29.99
+	game.next_dasher_index = 2
+	game.step(0.02, Vector2.ZERO)
+	check(game.enemies.size() == 2 and not is_instance_valid(oldest) and is_instance_valid(newer) and game.anchor != null and game.kills == 0, "When only Dashers fill the arena, the oldest Dasher makes room")
+	game.enemy_limit = 100
+
+func _test_anchor_combat() -> void:
+	fresh()
+	var center: Vector2 = game.player.position
+	var boss := _spawn_test_anchor(center + Vector2(360, 0))
+	var closer := target(center + Vector2(60, 0))
+	check(game._pulse_target() == boss, "Pulse prioritizes Anchor at the inclusive 360px boundary")
+	boss.position.x += 1
+	check(game._pulse_target() == closer, "Pulse targets the nearest enemy when Anchor is outside 360px")
+	game._remove_enemy(closer)
+	boss.position = center + Vector2(55, 0)
+	game._fire(boss)
+	var bullet: Projectile = game.bullets[0]
+	bullet.position = boss.position + Vector2(30, 0)
+	bullet.speed = 0.0
+	game.step(0.01, Vector2.ZERO)
+	check(boss.hp == 17 and game.kills == 0 and game.anchor_fill.size.x < game.ANCHOR_BAR_WIDTH, "One Pulse projectile clips the wider boss hitbox and updates HP without kill rewards")
+	game.arc_equipped = true
+	game.step(0.01, Vector2.ZERO)
+	check(boss.hp == 16 and game.kills == 0, "One Arc pulse hits the boss only once even with spare target slots")
+	game.arc_cooldown = 0.0
+	target(center + Vector2(60, 0))
+	target(center + Vector2(65, 0))
+	var fourth := target(center + Vector2(70, 0))
+	game.step(0.01, Vector2.ZERO)
+	check(boss.hp == 15 and game.kills == 2 and is_instance_valid(fourth), "Arc chooses three distinct closest foes and damages the boss once")
+	var gem_count: int = game.gems.size()
+	boss.hp = 1
+	boss.warning_left = 0.01
+	boss.pulse_center = center
+	game.arc_cooldown = 0.0
+	game.step(0.01, Vector2.ZERO)
+	check(game.state == game.State.WON and game.player.health == 5 and game.kills == 4 and game.coins == 4 and game.gems.size() == gem_count + 2, "Killing the boss cancels a pulse due that step and counts one kill and reward")
+	check(not game.hud_anchor.visible, "Boss HUD hides at the result")
+	game.primary_button.pressed.emit()
+	check(game.state == game.State.PLAYING and game.wave == 1 and not game.anchor_spawned and game.anchor == null and not game.hud_anchor.visible, "Replay resets the boss, HUD and arrival state")
+
+	fresh()
+	boss = _spawn_test_anchor(game.player.position + Vector2(70, 0))
+	boss.hp = 1
+	game.arc_equipped = true
+	game.player.health = 1
+	game.arc_cooldown = 1.0
+	game._fire(boss)
+	game.bullets[0].position = boss.position
+	target(game.player.position)
+	game.step(0.01, Vector2.ZERO)
+	check(game.state == game.State.LOST and game.kills == 1, "Lethal contact from another enemy overrides a same-step boss kill")
+
+func _test_anchor_pulse() -> void:
+	fresh()
+	var center: Vector2 = game.player.position
+	var boss := _spawn_test_anchor(center + Vector2(300, 0))
+	game.shot_cooldown = 10000.0
+	game.spawn_cooldown = 10000.0
+	game.step(2.49, Vector2.ZERO)
+	check(boss.warning_left == 0.0, "No circle before 2.5 seconds after arrival")
+	game.step(0.01, Vector2.ZERO)
+	check(boss.pulse_center == center and is_equal_approx(boss.warning_left, 0.9), "First circle locks the player's initial position and gives a 0.9s warning")
+	game.toggle_pause()
+	game.step(0.5, Vector2.ZERO)
+	check(is_equal_approx(boss.warning_left, 0.9), "Pause freezes the pulse warning")
+	game.toggle_pause()
+	game.progression.add_xp(5)
+	game.step(0.1, Vector2.ZERO)
+	var remaining: float = boss.warning_left
+	game.step(0.5, Vector2.ZERO)
+	check(game.state == game.State.LEVEL_UP and boss.warning_left == remaining, "An upgrade menu freezes the same pulse")
+	game.choose_upgrade(0)
+	game.player.position = center + Vector2(81, 0)
+	game.step(0.8, Vector2.ZERO)
+	check(game.player.health == game.player.max_health and boss.pulse_center == center and boss.flash_left > 0.0, "At 81px the locked circle bursts with no damage")
+	game.step(2.6, Vector2.ZERO)
+	check(boss.warning_left > 0.0 and boss.pulse_center == game.player.position, "Next warning starts 3.5 seconds after the first")
+	game.player.position = boss.pulse_center + Vector2(0, 80)
+	var health_before: int = game.player.health
+	game.step(0.9, Vector2.ZERO)
+	check(game.player.health == health_before - 1 and is_equal_approx(game.player.invulnerability_left, 0.75), "At 80px the circle deals one damage and starts shared immunity")
+	game.step(0.2, Vector2.ZERO)
+	check(game.player.health == health_before - 1, "An expired pulse never deals damage twice")
+	boss.warning_left = 0.5
+	game.wave_elapsed = 59.99
+	game.step(0.02, Vector2.ZERO)
+	check(game.state == game.State.LOST and game.overlay_title.text == "TIME UP" and boss.warning_left == 0.0 and boss.flash_left == 0.0 and not game.hud_anchor.visible, "Timeout while Anchor lives clears the pulse and shows TIME UP")

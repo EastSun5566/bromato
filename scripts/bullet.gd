@@ -23,7 +23,7 @@ func tick(delta: float, enemies: Array[Chaser], arena: Rect2) -> Chaser:
 		if not enemy.alive:
 			continue
 		var offset := position - enemy.position
-		var radius := RADIUS + Chaser.RADIUS
+		var radius := RADIUS + enemy.hit_radius()
 		var c := offset.length_squared() - radius * radius
 		var impact := 0.0
 		if c > 0.0:

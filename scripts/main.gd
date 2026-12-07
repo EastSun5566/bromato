@@ -4,12 +4,17 @@ enum State { MENU, PLAYING, PAUSED, WON, LOST, LEVEL_UP, SHOP }
 const PLAYER_SCENE := preload("res://scenes/player.tscn")
 const ENEMY_SCENE := preload("res://scenes/enemy.tscn")
 const DASHER_SCENE := preload("res://scenes/dasher.tscn")
+const ANCHOR_SCENE := preload("res://scenes/anchor.tscn")
 const BULLET_SCENE := preload("res://scenes/bullet.tscn")
 const GEM_SCENE := preload("res://scenes/experience.tscn")
 const GEM_LIMIT := 256
 const ARENA := Rect2(32, 108, 1216, 580)
 const WAVE_COUNT := 3
-const DASHER_SCHEDULE := [[], [12.0, 30.0, 48.0], [8.0, 20.0, 32.0, 44.0, 56.0]]
+const DASHER_SCHEDULE := [[], [12.0, 30.0, 48.0], [8.0, 20.0]]
+const ANCHOR_ARRIVAL := 30.0
+const ANCHOR_TARGET_RANGE := 360.0
+const ANCHOR_ADD_INTERVAL := 1.4
+const ANCHOR_BAR_WIDTH := 320.0
 const HEAL_ITEM := "heal"
 const HEAL_COST := 6
 const HEAL_AMOUNT := 2
@@ -46,6 +51,8 @@ var arc_flash: Line2D
 var spawn_cooldown: float = 0.0
 var next_dasher_index := 0
 var enemies: Array[Chaser] = []
+var anchor: Anchor
+var anchor_spawned := false
 var bullets: Array[Projectile] = []
 var gems: Array[ExperienceGem] = []
 var progression := RunProgression.new()
@@ -69,6 +76,9 @@ var hud_health: Label
 var hud_time: Label
 var hud_kills: Label
 var hud_weapons: Label
+var hud_anchor: Label
+var anchor_track: ColorRect
+var anchor_fill: ColorRect
 var progress: ColorRect
 var overlay: Control
 var overlay_title: Label
@@ -144,24 +154,29 @@ func step(delta: float, movement: Vector2) -> void:
 	for bullet in bullets.duplicate():
 		var hit: Chaser = bullet.tick(delta, enemies, ARENA)
 		if hit != null:
-			_defeat_enemy(hit)
+			_hit_enemy(hit)
 		if bullet.spent:
 			bullets.erase(bullet)
 			bullet.free()
 	_step_arc_ring(delta)
+	if anchor != null and anchor.resolve_pulse(player.position):
+		player.take_hit()
 	for enemy in enemies:
 		if enemy.touches_player(player.position, Survivor.RADIUS):
 			player.take_hit()
-			if player.health <= 0:
-				finish(false)
-				return
+	if player.health <= 0:
+		finish(false)
+		return
 	wave_elapsed += delta
 	elapsed = (wave - 1) * wave_duration + wave_elapsed
+	if anchor_spawned and anchor == null:
+		finish(true)
+		return
 	if wave_duration - wave_elapsed <= 0.0000001:
 		wave_elapsed = wave_duration
 		elapsed = wave * wave_duration
 		if wave == WAVE_COUNT:
-			finish(true)
+			finish(false, true)
 		else:
 			_complete_wave()
 		return
@@ -171,15 +186,17 @@ func step(delta: float, movement: Vector2) -> void:
 			gems.erase(gem)
 			gem.free()
 	_spawn_due_dashers()
+	var anchor_arrived := _spawn_due_anchor()
 	if _begin_level_up():
 		return
 	shot_cooldown = maxf(0.0, shot_cooldown - delta)
 	if shot_cooldown <= 0.0:
-		var target := nearest_enemy()
+		var target := _pulse_target()
 		if target != null:
 			_fire(target)
 			shot_cooldown = progression.firing_interval(shot_interval)
-	spawn_cooldown -= delta
+	if not anchor_arrived:
+		spawn_cooldown -= delta
 	if spawn_cooldown <= 0.0:
 		if enemies.size() < enemy_limit:
 			spawn_enemy()
@@ -188,6 +205,7 @@ func step(delta: float, movement: Vector2) -> void:
 
 func start_run() -> void:
 	_clear_entities()
+	anchor_spawned = false
 	progression = RunProgression.new()
 	player.speed = base_player_speed
 	player.max_health = base_max_health
@@ -230,6 +248,7 @@ func _complete_wave() -> void:
 		_open_shop()
 
 func _clear_entities() -> void:
+	anchor = null
 	arc_flash_left = 0.0
 	arc_flash.hide()
 	for bullet in bullets:
@@ -242,18 +261,23 @@ func _clear_entities() -> void:
 	bullets.clear()
 	enemies.clear()
 
-func nearest_enemy(radius: float = INF) -> Chaser:
+func nearest_enemy(radius: float = INF, excluded: Array[Chaser] = []) -> Chaser:
 	var closest: Chaser = null
 	var radius_squared := radius * radius
 	var distance := INF
 	for enemy in enemies:
-		if not enemy.alive:
+		if not enemy.alive or enemy in excluded:
 			continue
 		var candidate := player.position.distance_squared_to(enemy.position)
 		if candidate <= radius_squared and candidate < distance:
 			distance = candidate
 			closest = enemy
 	return closest
+
+func _pulse_target() -> Chaser:
+	if anchor != null and player.position.distance_squared_to(anchor.position) <= ANCHOR_TARGET_RANGE * ANCHOR_TARGET_RANGE:
+		return anchor
+	return nearest_enemy()
 
 func _step_arc_ring(delta: float) -> void:
 	if arc_flash_left > 0.0:
@@ -265,14 +289,15 @@ func _step_arc_ring(delta: float) -> void:
 	arc_cooldown = maxf(0.0, arc_cooldown - delta)
 	if arc_cooldown > 0.0:
 		return
-	var hit := false
+	var targets: Array[Chaser] = []
 	for i in range(ARC_TARGET_LIMIT):
-		var target := nearest_enemy(ARC_RADIUS)
+		var target := nearest_enemy(ARC_RADIUS, targets)
 		if target == null:
 			break
-		_defeat_enemy(target)
-		hit = true
-	if hit:
+		targets.append(target)
+	for target in targets:
+		_hit_enemy(target)
+	if not targets.is_empty():
 		arc_cooldown = progression.firing_interval(ARC_INTERVAL)
 		arc_flash_left = ARC_FLASH_DURATION
 		arc_flash.position = player.position
@@ -484,6 +509,8 @@ func _upgrade_description(id: String) -> String:
 	return ""
 
 func current_spawn_interval() -> float:
+	if anchor_spawned:
+		return ANCHOR_ADD_INTERVAL
 	var tier := floori(elapsed / maxf(0.01, difficulty_step))
 	return maxf(minimum_spawn_interval, initial_spawn_interval - tier * spawn_interval_decrease)
 
@@ -493,6 +520,33 @@ func _spawn_due_dashers() -> void:
 		# A full arena consumes this slot instead of delaying it.
 		next_dasher_index += 1
 		spawn_enemy(DASHER_SCENE)
+
+func _spawn_due_anchor() -> bool:
+	if wave != WAVE_COUNT or anchor_spawned or wave_elapsed + 0.0000001 < ANCHOR_ARRIVAL:
+		return false
+	if enemies.size() >= enemy_limit:
+		var oldest := enemies[0]
+		for enemy in enemies:
+			if not enemy is Dasher:
+				oldest = enemy
+				break
+		_remove_enemy(oldest)
+	var middle := ARENA.get_center()
+	var candidates := [
+		Vector2(middle.x, ARENA.position.y), Vector2(ARENA.end.x, middle.y),
+		Vector2(middle.x, ARENA.end.y), Vector2(ARENA.position.x, middle.y),
+	]
+	var spawn_at: Vector2 = candidates[0]
+	for candidate: Vector2 in candidates:
+		if candidate.distance_squared_to(player.position) > spawn_at.distance_squared_to(player.position):
+			spawn_at = candidate
+	anchor = ANCHOR_SCENE.instantiate()
+	anchor.position = spawn_at.move_toward(middle, Anchor.BODY_RADIUS)
+	world.add_child(anchor)
+	enemies.append(anchor)
+	anchor_spawned = true
+	spawn_cooldown = ANCHOR_ADD_INTERVAL
+	return true
 
 func spawn_enemy(scene: PackedScene = ENEMY_SCENE) -> Chaser:
 	if enemies.size() >= enemy_limit:
@@ -511,6 +565,15 @@ func _defeat_enemy(enemy: Chaser) -> void:
 	drop_experience(enemy.position)
 	kills += 1
 	coins += 1
+	if enemy == anchor:
+		anchor = null
+	_remove_enemy(enemy)
+
+func _hit_enemy(enemy: Chaser) -> void:
+	if enemy.take_weapon_hit():
+		_defeat_enemy(enemy)
+
+func _remove_enemy(enemy: Chaser) -> void:
 	enemy.alive = false
 	enemies.erase(enemy)
 	enemy.free()
@@ -525,14 +588,18 @@ func toggle_pause() -> void:
 		state = State.PLAYING
 		overlay.hide()
 
-func finish(won: bool) -> void:
+func finish(won: bool, timed_out: bool = false) -> void:
 	state = State.WON if won else State.LOST
+	if anchor != null:
+		anchor.clear_pulse()
 	get_tree().paused = false
 	upgrade_overlay.hide()
 	shop_overlay.hide()
 	progression.offers.clear()
 	_update_hud()
 	var title := "SIGNAL SURVIVED" if won else "SIGNAL LOST"
+	if timed_out:
+		title = "TIME UP"
 	var detail := "Wave %d/%d  /  %d cleared  /  Level %d\nSurvived %s" % [wave, WAVE_COUNT, kills, progression.level, _format_time(elapsed)]
 	_show_overlay(title, detail, "PLAY AGAIN")
 
@@ -560,6 +627,13 @@ func _update_hud() -> void:
 	hud_time.text = _format_time(wave_duration - wave_elapsed)
 	hud_kills.text = "%d COINS   /   %d CLEARED" % [coins, kills]
 	hud_weapons.text = "Pulse Blaster  /  Arc Ring" if arc_equipped else "Pulse Blaster"
+	var showing_anchor := anchor != null and state != State.WON and state != State.LOST
+	hud_anchor.visible = showing_anchor
+	anchor_track.visible = showing_anchor
+	anchor_fill.visible = showing_anchor
+	if showing_anchor:
+		hud_anchor.text = "THE ANCHOR  %d / %d" % [anchor.hp, Anchor.MAX_HP]
+		anchor_fill.size.x = ANCHOR_BAR_WIDTH * float(anchor.hp) / Anchor.MAX_HP
 	hud_xp.text = "LEVEL %02d  /  %s" % [progression.level, "MAX" if progression.is_maxed() else "%d / %d XP" % [progression.xp, progression.required_xp()]]
 	xp_fill.size.x = 430.0 * (1.0 if progression.is_maxed() else clampf(float(progression.xp) / progression.required_xp(), 0.0, 1.0))
 	progress.size.x = 1216.0 * wave_elapsed / maxf(0.01, wave_duration)
@@ -617,6 +691,21 @@ func _build_ui() -> void:
 	hud_wave = _label("", Vector2(562, 57), Vector2(156, 18), 12, Color("a7b9cf"))
 	hud_wave.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	ui.add_child(hud_wave)
+	hud_anchor = _label("", Vector2(480, 111), Vector2(ANCHOR_BAR_WIDTH, 22), 15, Color("ebc9ff"))
+	hud_anchor.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	ui.add_child(hud_anchor)
+	anchor_track = ColorRect.new()
+	anchor_track.position = Vector2(480, 137)
+	anchor_track.size = Vector2(ANCHOR_BAR_WIDTH, 5)
+	anchor_track.color = Color("352349")
+	anchor_track.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ui.add_child(anchor_track)
+	anchor_fill = ColorRect.new()
+	anchor_fill.position = anchor_track.position
+	anchor_fill.size = anchor_track.size
+	anchor_fill.color = Anchor.PURPLE
+	anchor_fill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ui.add_child(anchor_fill)
 	hud_kills = _label("", Vector2(900, 30), Vector2(348, 30), 17, Color("f3d38b"))
 	hud_kills.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	ui.add_child(hud_kills)
