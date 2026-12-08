@@ -30,6 +30,8 @@ func _run() -> void:
 	game = load("res://scenes/main.tscn").instantiate()
 	root.add_child(game)
 	game.set_physics_process(false)
+	# The accelerated simulations run without waiting for the audio mixer.
+	game.feedback.set_enabled(false)
 	check(game.state == game.State.MENU and game.overlay.visible, "Starts at menu without running the simulation")
 	check(InputMap.action_get_events("move_left").size() == 2, "WASD and arrow bindings registered")
 	game.primary_button.pressed.emit()
@@ -170,7 +172,10 @@ func _run() -> void:
 	_test_anchor_arrival()
 	_test_anchor_combat()
 	_test_anchor_pulse()
+	await _test_combat_feedback()
 	game.free()
+	# Let the audio server release stopped playback before shutting down.
+	await create_timer(0.2).timeout
 	print("RESULT: %d checks, %d failures" % [checks, failures])
 	quit(1 if failures > 0 else 0)
 
@@ -781,3 +786,88 @@ func _test_anchor_pulse() -> void:
 	game.wave_elapsed = 59.99
 	game.step(0.02, Vector2.ZERO)
 	check(game.state == game.State.LOST and game.overlay_title.text == "TIME UP" and boss.warning_left == 0.0 and boss.flash_left == 0.0 and not game.hud_anchor.visible, "Timeout while Anchor lives clears the pulse and shows TIME UP")
+
+func _test_combat_feedback() -> void:
+	fresh()
+	var effects: CombatFeedback = game.feedback
+	var center: Vector2 = game.player.position
+	game.shot_cooldown = 10000.0
+	target(center)
+	game.step(0.01, Vector2.ZERO)
+	check(game.player.health == 4 and game.player.hurt_flash_left == 0.18 and game.hud_health.get_theme_color("font_color") == Survivor.HURT_COLOR, "Effective damage starts the player and HUD hurt feedback")
+	game.step(0.1, Vector2.ZERO)
+	check(is_equal_approx(game.player.hurt_flash_left, 0.08) and game.player.health == 4, "Invulnerability prevents feedback from retriggering")
+	game.step(0.081, Vector2.ZERO)
+	check(game.player.hurt_flash_left == 0.0 and game.hud_health.get_theme_color("font_color") == Color("77caff"), "Health tint returns to normal while invulnerability remains")
+	finish_current_wave()
+	game.coins = 6
+	game.buy_shop_item(0)
+	check(game.player.health == 5 and game.player.hurt_flash_left == 0.0 and effects.pending == CombatFeedback.Cue.NONE, "Shop repair does not trigger damage feedback")
+
+	fresh()
+	effects.set_enabled(true)
+	var foe := target(center + Vector2(70, 0))
+	game._fire(foe)
+	game.step(0.1, Vector2.ZERO)
+	check(game.kills == 1 and effects.marks.size() == 1 and effects.marks[0].position == center + Vector2(70, 0) and effects.marks[0].time_left == 0.12, "A weapon hit leaves a 120ms mark at the defeated enemy")
+	check(is_equal_approx(effects.hit_gap_left, 0.08), "A hit sound starts an 80ms rate limit")
+	await process_frame
+	effects.stop_audio()
+	effects.request_cue(CombatFeedback.Cue.HIT)
+	effects.flush_audio()
+	check(effects.playing == CombatFeedback.Cue.NONE, "A second hit sound within 80ms is dropped")
+	game.toggle_pause()
+	game.step(1.0, Vector2.ZERO)
+	check(effects.marks.size() == 1 and effects.marks[0].time_left == 0.12 and effects.pending == CombatFeedback.Cue.NONE, "Pause freezes hit marks and stops audio")
+	game.toggle_pause()
+	game.step(0.121, Vector2.ZERO)
+	check(effects.marks.is_empty(), "Resuming allows the hit mark to expire")
+
+	fresh()
+	effects.set_enabled(false)
+	var dasher := _place_dasher(center - Vector2(180, 0))
+	var dasher_warnings: Array[bool] = []
+	dasher.warning_started.connect(func() -> void: dasher_warnings.append(true))
+	game.step(0.01, Vector2.ZERO)
+	game.step(Dasher.WINDUP_TIME / 2.0, Vector2.DOWN)
+	check(dasher_warnings.size() == 1 and is_equal_approx(dasher.warning_progress(), 0.5), "Dasher emits one onset and shows half progress midway")
+	game.progression.add_xp(5)
+	game.step(0.01, Vector2.ZERO)
+	var progress_before_upgrade := dasher.warning_progress()
+	game.step(1.0, Vector2.ZERO)
+	check(game.state == game.State.LEVEL_UP and effects.playing == CombatFeedback.Cue.NONE and dasher.warning_progress() == progress_before_upgrade, "Upgrade menu freezes the warning and stops the cue")
+	game.choose_upgrade(0)
+	game.step(Dasher.WINDUP_TIME / 2.0, Vector2.ZERO)
+	check(dasher.warning_progress() == 0.0 and dasher.phase != Dasher.Phase.WINDUP and dasher_warnings.size() == 1, "Dash removes the warning without replaying its cue")
+
+	fresh()
+	var boss := _spawn_test_anchor(center + Vector2(230, 0))
+	game.shot_cooldown = 10000.0
+	var anchor_warnings: Array[bool] = []
+	boss.warning_started.connect(func() -> void: anchor_warnings.append(true))
+	game.step(Anchor.FIRST_PULSE, Vector2.ZERO)
+	game.step(Anchor.WARNING_TIME / 2.0, Vector2.DOWN)
+	check(anchor_warnings.size() == 1 and is_equal_approx(boss.warning_progress(), 0.5) and boss.pulse_center == center, "Anchor warning advances around its original center and only cues once")
+	game.finish(false)
+	check(boss.warning_progress() == 0.0 and effects.marks.is_empty() and game.player.hurt_flash_left == 0.0 and effects.playing == CombatFeedback.Cue.NONE, "Results clear warning and transient feedback")
+
+	fresh()
+	effects.set_enabled(true)
+	effects.request_cue(CombatFeedback.Cue.HIT)
+	effects.request_cue(CombatFeedback.Cue.DASHER)
+	effects.request_cue(CombatFeedback.Cue.HURT)
+	check(effects.pending == CombatFeedback.Cue.HURT, "Hurt and warning cues take precedence over weapon hits")
+	effects.flush_audio()
+	await process_frame
+	game.toggle_pause()
+	game.sfx_button.pressed.emit()
+	check(not effects.enabled and not effects.player.playing and effects.pending == CombatFeedback.Cue.NONE and game.sfx_button.text == "SFX: OFF", "Mute immediately stops playback")
+	game.secondary_button.pressed.emit()
+	check(not effects.enabled and effects.marks.is_empty() and game.player.hurt_flash_left == 0.0, "Restart retains mute and clears transient effects")
+	foe = target(center + Vector2(70, 0))
+	game._fire(foe)
+	game.step(0.1, Vector2.ZERO)
+	check(effects.marks.size() == 1 and not effects.player.playing, "Silent mode preserves visible hit feedback")
+	game.toggle_pause()
+	game.sfx_button.pressed.emit()
+	check(effects.enabled and game.sfx_button.text == "SFX: ON", "SFX can be turned back on during the same session")

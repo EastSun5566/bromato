@@ -1,6 +1,8 @@
 class_name Dasher
 extends Chaser
 
+signal warning_started
+
 enum Phase { CHASE, WINDUP, DASH, RECOVER }
 
 const TRIGGER_RANGE := 230.0
@@ -33,6 +35,7 @@ func tick(delta: float, target: Vector2, arena: Rect2) -> void:
 		var windup_step := minf(delta, phase_left)
 		phase_left -= windup_step
 		delta -= windup_step
+		queue_redraw()
 		if phase_left > 0.0000001:
 			return
 		phase = Phase.DASH
@@ -74,6 +77,15 @@ func _begin_windup(target: Vector2, arena: Rect2) -> void:
 	dash_end = position + locked_direction * maxf(0.0, distance)
 	phase = Phase.WINDUP
 	phase_left = WINDUP_TIME
+	warning_started.emit()
+
+func warning_progress() -> float:
+	return clampf(1.0 - phase_left / WINDUP_TIME, 0.0, 1.0) if phase == Phase.WINDUP else 0.0
+
+func clear_warning() -> void:
+	if phase == Phase.WINDUP:
+		phase = Phase.RECOVER
+		queue_redraw()
 
 func touches_player(at: Vector2, player_radius: float) -> bool:
 	if super.touches_player(at, player_radius):
@@ -92,6 +104,10 @@ func _draw() -> void:
 			var flank := locked_direction.orthogonal() * 8.0
 			draw_line(Vector2.ZERO, path, Color(1.0, 0.48, 0.18, 0.24), 18.0, true)
 			draw_line(Vector2.ZERO, path, ORANGE, 3.0, true)
+			var front := path * warning_progress()
+			if not front.is_zero_approx():
+				draw_line(Vector2.ZERO, front, Color("ffe4b5"), 5.0, true)
+			draw_circle(front, 4.0, Color("fff1d4"), true, -1.0, true)
 			draw_polyline(PackedVector2Array([tip + flank, path, tip - flank]), ORANGE, 3.0, true)
 	draw_colored_polygon(PackedVector2Array(DIAMOND), Color("b86542") if phase == Phase.RECOVER else ORANGE)
 	draw_polyline(PackedVector2Array([DIAMOND[0], DIAMOND[1], DIAMOND[2], DIAMOND[3], DIAMOND[0]]), Color("ffe4b5"), 1.5, true)

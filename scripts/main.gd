@@ -71,6 +71,7 @@ var hud_xp: Label
 var xp_fill: ColorRect
 var player: Survivor
 var world: Node2D
+var feedback: CombatFeedback
 var rng := RandomNumberGenerator.new()
 var hud_health: Label
 var hud_time: Label
@@ -85,6 +86,7 @@ var overlay_title: Label
 var overlay_description: Label
 var primary_button: Button
 var secondary_button: Button
+var sfx_button: Button
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -93,6 +95,8 @@ func _ready() -> void:
 	world = Node2D.new()
 	world.name = "World"
 	add_child(world)
+	feedback = CombatFeedback.new()
+	world.add_child(feedback)
 	arc_flash = Line2D.new()
 	arc_flash.width = 3.0
 	arc_flash.default_color = Color("99f2dc")
@@ -148,6 +152,7 @@ func step(delta: float, movement: Vector2) -> void:
 		return
 	var remaining := maxf(0.0, wave_duration - wave_elapsed)
 	delta = minf(delta, remaining)
+	feedback.tick(delta)
 	player.tick(delta, movement, ARENA)
 	for enemy in enemies:
 		enemy.tick(delta, player.position, ARENA)
@@ -155,15 +160,16 @@ func step(delta: float, movement: Vector2) -> void:
 		var hit: Chaser = bullet.tick(delta, enemies, ARENA)
 		if hit != null:
 			_hit_enemy(hit)
+			feedback.request_cue(CombatFeedback.Cue.HIT)
 		if bullet.spent:
 			bullets.erase(bullet)
 			bullet.free()
 	_step_arc_ring(delta)
 	if anchor != null and anchor.resolve_pulse(player.position):
-		player.take_hit()
+		_hurt_player()
 	for enemy in enemies:
 		if enemy.touches_player(player.position, Survivor.RADIUS):
-			player.take_hit()
+			_hurt_player()
 	if player.health <= 0:
 		finish(false)
 		return
@@ -201,7 +207,12 @@ func step(delta: float, movement: Vector2) -> void:
 		if enemies.size() < enemy_limit:
 			spawn_enemy()
 		spawn_cooldown = current_spawn_interval()
+	feedback.flush_audio()
 	_update_hud()
+
+func _hurt_player() -> void:
+	if player.take_hit():
+		feedback.request_cue(CombatFeedback.Cue.HURT)
 
 func start_run() -> void:
 	_clear_entities()
@@ -249,8 +260,7 @@ func _complete_wave() -> void:
 
 func _clear_entities() -> void:
 	anchor = null
-	arc_flash_left = 0.0
-	arc_flash.hide()
+	_clear_combat_feedback()
 	for bullet in bullets:
 		bullet.free()
 	for enemy in enemies:
@@ -260,6 +270,12 @@ func _clear_entities() -> void:
 	gems.clear()
 	bullets.clear()
 	enemies.clear()
+
+func _clear_combat_feedback() -> void:
+	feedback.reset()
+	player.clear_hurt_flash()
+	arc_flash_left = 0.0
+	arc_flash.hide()
 
 func nearest_enemy(radius: float = INF, excluded: Array[Chaser] = []) -> Chaser:
 	var closest: Chaser = null
@@ -298,6 +314,7 @@ func _step_arc_ring(delta: float) -> void:
 	for target in targets:
 		_hit_enemy(target)
 	if not targets.is_empty():
+		feedback.request_cue(CombatFeedback.Cue.HIT)
 		arc_cooldown = progression.firing_interval(ARC_INTERVAL)
 		arc_flash_left = ARC_FLASH_DURATION
 		arc_flash.position = player.position
@@ -338,6 +355,7 @@ func _begin_level_up() -> bool:
 		return false
 	state = State.LEVEL_UP
 	get_tree().paused = true
+	feedback.stop_audio()
 	overlay.hide()
 	upgrade_title.text = "LEVEL %02d  /  CHOOSE YOUR EDGE" % progression.level
 	for i in range(upgrade_buttons.size()):
@@ -541,6 +559,7 @@ func _spawn_due_anchor() -> bool:
 		if candidate.distance_squared_to(player.position) > spawn_at.distance_squared_to(player.position):
 			spawn_at = candidate
 	anchor = ANCHOR_SCENE.instantiate()
+	anchor.warning_started.connect(feedback.request_cue.bind(CombatFeedback.Cue.ANCHOR))
 	anchor.position = spawn_at.move_toward(middle, Anchor.BODY_RADIUS)
 	world.add_child(anchor)
 	enemies.append(anchor)
@@ -552,6 +571,8 @@ func spawn_enemy(scene: PackedScene = ENEMY_SCENE) -> Chaser:
 	if enemies.size() >= enemy_limit:
 		return null
 	var enemy: Chaser = scene.instantiate()
+	if enemy is Dasher:
+		enemy.warning_started.connect(feedback.request_cue.bind(CombatFeedback.Cue.DASHER))
 	match rng.randi_range(0, 3):
 		0: enemy.position = Vector2(rng.randf_range(ARENA.position.x, ARENA.end.x), ARENA.position.y)
 		1: enemy.position = Vector2(ARENA.end.x, rng.randf_range(ARENA.position.y, ARENA.end.y))
@@ -570,6 +591,7 @@ func _defeat_enemy(enemy: Chaser) -> void:
 	_remove_enemy(enemy)
 
 func _hit_enemy(enemy: Chaser) -> void:
+	feedback.mark_hit(enemy.position)
 	if enemy.take_weapon_hit():
 		_defeat_enemy(enemy)
 
@@ -582,6 +604,7 @@ func toggle_pause() -> void:
 	if state == State.PLAYING:
 		state = State.PAUSED
 		get_tree().paused = true
+		feedback.stop_audio()
 		_show_overlay("TAKE A BREATH", "The arena can wait.\nYour run will continue exactly where you left it.", "RESUME")
 	elif state == State.PAUSED:
 		get_tree().paused = false
@@ -590,8 +613,12 @@ func toggle_pause() -> void:
 
 func finish(won: bool, timed_out: bool = false) -> void:
 	state = State.WON if won else State.LOST
+	_clear_combat_feedback()
 	if anchor != null:
 		anchor.clear_pulse()
+	for enemy in enemies:
+		if enemy is Dasher:
+			enemy.clear_warning()
 	get_tree().paused = false
 	upgrade_overlay.hide()
 	shop_overlay.hide()
@@ -614,8 +641,19 @@ func _show_overlay(title: String, description: String, action: String) -> void:
 	overlay_description.text = description
 	primary_button.text = action
 	secondary_button.visible = state == State.PAUSED
+	sfx_button.visible = state == State.MENU or state == State.PAUSED
 	overlay.show()
+	var menu_buttons: Array[Button] = [primary_button]
+	if secondary_button.visible:
+		menu_buttons.append(secondary_button)
+	if sfx_button.visible:
+		menu_buttons.append(sfx_button)
+	_link_focus(menu_buttons)
 	primary_button.grab_focus()
+
+func _toggle_sfx() -> void:
+	feedback.set_enabled(not feedback.enabled)
+	sfx_button.text = "SFX: ON" if feedback.enabled else "SFX: OFF"
 
 func _format_time(seconds: float) -> String:
 	var whole := maxi(0, ceili(seconds))
@@ -623,6 +661,7 @@ func _format_time(seconds: float) -> String:
 
 func _update_hud() -> void:
 	hud_health.text = "INTEGRITY   %d / %d" % [player.health, player.max_health]
+	hud_health.add_theme_color_override("font_color", Survivor.HURT_COLOR if player.hurt_flash_left > 0.0 else Color("77caff"))
 	hud_wave.text = "WAVE %d / %d" % [wave, WAVE_COUNT]
 	hud_time.text = _format_time(wave_duration - wave_elapsed)
 	hud_kills.text = "%d COINS   /   %d CLEARED" % [coins, kills]
@@ -763,6 +802,9 @@ func _build_ui() -> void:
 	panel.add_child(primary_button)
 	secondary_button = _button("RESTART RUN", Vector2(128, 352), start_run)
 	panel.add_child(secondary_button)
+	sfx_button = _button("SFX: ON", Vector2(418, 28), _toggle_sfx)
+	sfx_button.size = Vector2(138, 42)
+	panel.add_child(sfx_button)
 
 func _build_upgrade_ui(ui: Control) -> void:
 	upgrade_overlay = Control.new()

@@ -1,6 +1,8 @@
 class_name Anchor
 extends Chaser
 
+signal warning_started
+
 const BODY_RADIUS := 28.0
 const MAX_HP := 18
 const PULSE_RADIUS := 80.0
@@ -29,6 +31,7 @@ func tick(delta: float, target: Vector2, arena: Rect2) -> void:
 		pulse_cooldown += PULSE_INTERVAL
 		pulse_center = target
 		warning_left = WARNING_TIME
+		warning_started.emit()
 	if warning_left > 0.0:
 		warning_left = maxf(0.0, warning_left - warning_delta)
 		if warning_left <= 0.0000001:
@@ -56,12 +59,22 @@ func clear_pulse() -> void:
 	pulse_ready = false
 	queue_redraw()
 
+func warning_progress() -> float:
+	return clampf(1.0 - warning_left / WARNING_TIME, 0.0, 1.0) if warning_left > 0.0 else 0.0
+
 func _draw() -> void:
 	var center := pulse_center - position
 	if flash_left > 0.0:
 		draw_circle(center, PULSE_RADIUS, Color(0.68, 0.37, 0.96, 0.65))
 	if warning_left > 0.0 or flash_left > 0.0:
 		draw_arc(center, PULSE_RADIUS, 0, TAU, 64, PURPLE, 3.0, true)
+	if warning_left > 0.0:
+		var start := -PI / 2.0
+		var end := start + TAU * warning_progress()
+		var radius := PULSE_RADIUS - 9.0
+		if end > start:
+			draw_arc(center, radius, start, end, 48, Color("f5dbff"), 5.0, true)
+		draw_circle(center + Vector2.from_angle(end) * radius, 4.0, Color("f5dbff"), true, -1.0, true)
 	var body := Rect2(-24.0, -24.0, 48.0, 48.0)
 	draw_rect(body, Color("7643aa"))
 	draw_rect(body, PURPLE, false, 3.0)
